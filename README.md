@@ -111,3 +111,45 @@ The bridge orchestrates the two node wallets over RPC and hand-rolls no crypto: 
 spend of the mint limiter, built and signed by `mint-limiter` (which reaches no node and holds no
 credential) with the bridge wallet signing its fee coin; the Sequentia node signs the send, and
 bitcoind (holding the multisig descriptor) signs the reserve release via PSBT.
+
+## Development & Safety Invariants
+
+The service consists of Node 18+ ES modules with no runtime dependencies: `bridge.mjs` (HTTP API,
+polling loop, and reconciliation), `limiter.mjs` (mint limiter covenant integration),
+`setup-sbtc.mjs` (one-time provisioning), and `limiter-move.mjs` (one-time token move into the mint
+limiter). CI (`.github/workflows/tests.yml`) runs `npm run check` and `npm test` on Node 18.
+
+Changes to the credit or release paths must preserve the following invariants (all covered by unit
+tests in `test/`):
+
+- **Crash safety and ambiguous post-broadcast failures.** Each deposit and return is marked pending
+  before broadcast and completed only with a verified txid. An error after broadcast never clears
+  the pending sentinel, so an RPC timeout cannot double-mint SBTC or double-release reserve BTC on
+  retry. Peg-in credits carry a unique wallet comment (`sbtc-pegin:<key>`), and a peg-out persists
+  its decoded txid and reserve inputs before `sendrawtransaction`. On startup (`reconcileOnBoot`)
+  and before any retry, the bridge verifies pending entries against chain state and fails closed
+  when chain state is inconclusive.
+- **Mint limiter single-spend safety.** When `seq.mint_limiter` is configured, SBTC is reissued
+  only through the mint limiter covenant, never via bare `reissueasset`. A limiter mint's txid is
+  deterministic before broadcast (the covenant signs every input and output) and is persisted on the
+  credit's pending entry (`mint_txid`) before broadcast. The credit is sent only once that mint
+  confirms, because a transaction spending an input not owned by the wallet is untrusted until
+  confirmed. A pending `mint_txid` is never cleared while the mint can still land, and a retry
+  spends the same limiter coin so two mints for one credit can never both confirm.
+- **Peg-in / peg-out wallet isolation.** Because both flows share one Sequentia wallet, owed
+  peg-out returns are earmarked via `listunspent` with `include_unsafe = true` (capturing 0-conf
+  returns immediately), locked out of coin selection with `lockunspent`, and subtracted from
+  recyclable float immediately before each credit send rather than once per poll loop. A failed
+  earmark scan fails that credit closed rather than minting or risking spending a pending peg-out's
+  SBTC.
+- **General design rules.** Fail closed, verify against chain state rather than local state, and
+  keep the window between a safety check and the send it protects as narrow as possible. Sequentia
+  fees are paid in the configured ordinary asset (`seq.fee_asset`) under the open fee market rather
+  than in the Sequence token by default. RPC credentials are sent in an `Authorization: Basic`
+  header rather than embedded in the URL, as Node's `fetch` rejects inline credentials.
+
+### Configuration & Secrets
+
+`config.json`, `state.json`, `limiter.json`, mnemonic files (`*.words`, such as the mint limiter's
+operator mnemonic), and `*.log` are gitignored. Keep real RPC credentials, bearer tokens, multisig
+descriptors, and the SBTC asset ID out of `config.example.json` and any committed files.
