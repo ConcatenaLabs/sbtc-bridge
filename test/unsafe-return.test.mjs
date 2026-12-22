@@ -58,10 +58,26 @@ function makeSeqWallet({ sbtc = [] } = {}) {
       const [, , addrs, includeUnsafe, opts] = params;                     // [minconf, max, addrs, include_unsafe, {asset}]
       const wantAsset = opts && opts.asset;
       return node.sbtc
-        .filter((u) => (!wantAsset || u.asset === wantAsset)
+        .filter((u) => !u.locked                                           // sequentiad spend.cpp:287 omits locked coins
+                    && (!wantAsset || u.asset === wantAsset)
                     && (!addrs || !addrs.length || addrs.includes(u.address))
                     && (includeUnsafe === true || u.safe !== false))       // unsafe outputs listed ONLY when include_unsafe=true
-        .map((u) => ({ txid: u.txid, vout: u.vout, address: u.address, amount: u.amount, asset: u.asset }));  // locked ARE listed
+        .map((u) => ({ txid: u.txid, vout: u.vout, address: u.address, amount: u.amount, asset: u.asset }));
+    }
+    if (method === 'listlockunspent') {
+      return node.sbtc.filter((u) => u.locked).map((u) => ({ txid: u.txid, vout: u.vout }));
+    }
+    if (method === 'gettransaction') {
+      const [txid] = params;
+      const matching = node.sbtc.filter((u) => u.txid === txid);
+      if (!matching.length) throw new Error('Invalid or non-wallet transaction id');
+      const allSafe = matching.every((u) => u.safe !== false);
+      return {
+        txid,
+        confirmations: allSafe ? 1 : 0,
+        safe: allSafe,
+        details: matching.map((u) => ({ address: u.address, category: 'receive', amount: u.amount, vout: u.vout, asset: u.asset })),
+      };
     }
     if (method === 'lockunspent') {
       const [unlock, outpoints] = params;
@@ -101,7 +117,7 @@ function makeSeqWallet({ sbtc = [] } = {}) {
 
 // ---- Bitcoin node: peg-in deposits + reserve release ------------------------
 function makeBtcNode({ pegins = [], input = 'reserveUTXO' } = {}) {
-  const node = { pegins, input, decodeSeq: 0, walletTxs: new Set(), spent: new Set(), calls: {} };
+  const node = { pegins, input, decodeSeq: 0, walletTxs: new Set(), confirmedTxs: new Set(), spent: new Set(), calls: {} };
   node.btcrpc = async (method, params) => {
     node.calls[method] = (node.calls[method] || 0) + 1;
     if (method === 'listunspent') return node.pegins;                          // scanPegins: confirmed deposits
@@ -110,7 +126,7 @@ function makeBtcNode({ pegins = [], input = 'reserveUTXO' } = {}) {
     if (method === 'finalizepsbt') return { complete: true, hex: 'DEADBEEF' };
     if (method === 'decoderawtransaction') { node.decodeSeq++; return { txid: 'relTx-' + node.decodeSeq, vin: [{ txid: node.input, vout: 0 }] }; }
     if (method === 'sendrawtransaction') { const txid = 'relTx-' + node.decodeSeq; node.walletTxs.add(txid); node.spent.add(node.input + ':0'); return txid; }
-    if (method === 'gettransaction') { const id = params[0]; if (node.walletTxs.has(id)) return { txid: id }; throw new Error('Invalid or non-wallet transaction id'); }
+    if (method === 'gettransaction') { const id = params[0]; if (node.walletTxs.has(id)) return { txid: id, confirmations: node.confirmedTxs.has(id) ? 1 : 0 }; throw new Error('Invalid or non-wallet transaction id'); }
     if (method === 'gettxout') { return node.spent.has(params[0] + ':' + params[1]) ? null : { value: 1 }; }
     throw new Error('unexpected btc rpc ' + method);
   };
@@ -162,8 +178,13 @@ test('a 0-conf peg-out return that confirms mid-tick is locked + float-excluded 
   assert.equal(seq.wallet[0].address, 'seqRcpt');
   assert.equal(seq.wallet[0].amount, 0.5, 'recipient credited 1:1');
 
-  // --- scanPegouts runs SECOND: the return survived (and has since confirmed), so the reserve BTC releases ---
+  // --- scanPegouts runs SECOND: the return survived (and has since confirmed), so the reserve BTC broadcasts ---
   await scanPegouts();
   assert.equal(btc.walletTxs.size, 1, 'reserve BTC released for the peg-out (the return was never cannibalized)');
-  assert.ok(isCompleted(pegoutKey), 'peg-out completed — the user got their BTC');
+  assert.equal(doneEntry(pegoutKey).stage, 'broadcast', 'tracked as broadcast while 0-conf');
+  assert.equal(isCompleted(pegoutKey), false, 'float stays locked while 0-conf');
+
+  btc.confirmedTxs.add('relTx-1');
+  await scanPegouts();
+  assert.ok(isCompleted(pegoutKey), 'peg-out completed once confirmed on Bitcoin');
 });
