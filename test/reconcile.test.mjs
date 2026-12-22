@@ -49,7 +49,7 @@ function makeSeqNode({ held = 0, sendMode = 'ok' } = {}) {
 // ---- mock Bitcoin node ------------------------------------------------------
 // releaseMode: 'ok' | 'lose' (broadcast then throw) | 'fail' (throw before broadcast).
 function makeBtcNode({ pegins = [], releaseMode = 'ok', input = 'reserveUTXO' } = {}) {
-  const node = { pegins, releaseMode, input, decodeSeq: 0, walletTxs: new Set(), spent: new Set(), calls: {} };
+  const node = { pegins, releaseMode, input, decodeSeq: 0, walletTxs: new Set(), confirmedTxs: new Set(), spent: new Set(), calls: {} };
   node.btcrpc = async (method, params) => {
     node.calls[method] = (node.calls[method] || 0) + 1;
     if (method === 'listunspent') return node.pegins;
@@ -64,7 +64,7 @@ function makeBtcNode({ pegins = [], releaseMode = 'ok', input = 'reserveUTXO' } 
       if (node.releaseMode === 'lose') throw new Error('socket hang up (response lost after broadcast)');
       return txid;
     }
-    if (method === 'gettransaction') { const id = params[0]; if (node.walletTxs.has(id)) return { txid: id, confirmations: 0 }; throw new Error('Invalid or non-wallet transaction id'); }
+    if (method === 'gettransaction') { const id = params[0]; if (node.walletTxs.has(id)) return { txid: id, confirmations: node.confirmedTxs.has(id) ? 1 : 0 }; throw new Error('Invalid or non-wallet transaction id'); }
     if (method === 'gettxout') { return node.spent.has(params[0] + ':' + params[1]) ? null : { value: 1, confirmations: 6 }; }
     throw new Error('unexpected btc rpc ' + method);
   };
@@ -95,21 +95,24 @@ test('peg-in: ambiguous failure AFTER broadcast does not double-mint', async () 
   assert.equal(seq.wallet.length, 1, 'still exactly one credit — no unbacked SBTC');
 });
 
-test('peg-in: genuine pre-broadcast failure clears sentinel and retries exactly once', async () => {
+test('peg-in: post-mint send failure preserves mint_txid and retries delivery without re-minting', async () => {
   const state = freshState();
   state.pegins['depAddrB'] = { seq_recipient: 'seqRcptB', created: 0 };
-  const seq = makeSeqNode({ held: 0, sendMode: 'fail' });                            // nothing broadcast
+  const seq = makeSeqNode({ held: 0, sendMode: 'fail' });                            // reissue succeeds, send fails before broadcast
   const btc = makeBtcNode({ pegins: [{ txid: 'depB', vout: 0, address: 'depAddrB', amount: 0.25 }] });
   __configureForTest({ state, seqrpc: seq.seqrpc, btcrpc: btc.btcrpc, seq: SEQ_CFG, btc: BTC_CFG });
 
   const key = doneKey('btc', 'depB', 0);
   await scanPegins();
-  assert.equal(seq.wallet.length, 0, 'nothing broadcast');
-  assert.equal(doneEntry(key), undefined, 'sentinel cleared for a safe retry (not wedged)');
+  assert.equal(seq.wallet.length, 0, 'credit send did not broadcast');
+  assert.equal(seq.calls.reissueasset, 1, 'minted once');
+  assert.equal(doneEntry(key).stage, 'pending', 'pending record kept with mint_txid');
+  assert.equal(doneEntry(key).mint_txid, 'reissue-1', 'mint_txid persisted before sendtoaddress');
 
   seq.sendMode = 'ok';
   await scanPegins();
-  assert.equal(seq.wallet.length, 1, 'retried and credited exactly once');
+  assert.equal(seq.calls.reissueasset, 1, 'did NOT re-mint on delivery retry');
+  assert.equal(seq.wallet.length, 1, 'retried delivery and credited exactly once');
   assert.equal(doneEntry(key).stage, 'done');
   assert.equal(doneEntry(key).txid, 'seqsend-2');
 });
@@ -169,14 +172,20 @@ test('peg-out: ambiguous failure AFTER broadcast does not double-release', async
   await scanPegouts();
   assert.equal(btc.calls.sendrawtransaction, 1, 'broadcast attempted once');
   assert.equal(btc.walletTxs.size, 1, 'one reserve release on-chain');
-  assert.equal(doneEntry(key).stage, 'done');
-  assert.equal(doneEntry(key).txid, 'relTx-1', 'record completed with the real release txid');
+  assert.equal(doneEntry(key).stage, 'broadcast', 'tracked in broadcast state while 0-conf');
+  assert.equal(doneEntry(key).txid, 'relTx-1', 'record tracks the real release txid');
 
-  // Re-scan the same still-present return UTXO: must NOT release reserve again.
+  // Re-scan the same still-present return UTXO at 0-conf: must NOT release reserve again.
   btc.releaseMode = 'ok';
   await scanPegouts();
-  assert.equal(btc.calls.sendrawtransaction, 1, 'no second broadcast');
-  assert.equal(btc.walletTxs.size, 1, 'still exactly one release — no double-spend of the reserve');
+  assert.equal(btc.calls.sendrawtransaction, 1, 'no second broadcast while 0-conf');
+  assert.equal(doneEntry(key).stage, 'broadcast', 'stays broadcast until Bitcoin confirms');
+
+  // Once confirmed on Bitcoin, transitions to done without re-broadcasting.
+  btc.confirmedTxs.add('relTx-1');
+  await scanPegouts();
+  assert.equal(btc.calls.sendrawtransaction, 1, 'still only one broadcast');
+  assert.equal(doneEntry(key).stage, 'done');
 });
 
 test('peg-out: pre-broadcast failure with unspent inputs clears sentinel and retries once', async () => {
@@ -195,20 +204,28 @@ test('peg-out: pre-broadcast failure with unspent inputs clears sentinel and ret
   btc.releaseMode = 'ok';
   await scanPegouts();
   assert.equal(btc.walletTxs.size, 1, 'retried and released exactly once');
+  assert.equal(doneEntry(key).stage, 'broadcast');
+  btc.confirmedTxs.add('relTx-2');
+  await scanPegouts();
   assert.equal(doneEntry(key).stage, 'done');
 });
 
-test('peg-out boot reconcile: placeholder whose release DID broadcast is completed', async () => {
+test('peg-out boot reconcile: placeholder whose release DID broadcast is tracked and completed on confirm', async () => {
   const state = freshState();
   const key = doneKey('seq', 'retC', 0);
   state.done[key] = { stage: 'pending', txid: 'relTx-boot', inputs: [{ txid: 'reserveC', vout: 0 }], at: 1 };
   const seq = makeSeqNode({});
   const btc = makeBtcNode({ input: 'reserveC' });
-  btc.walletTxs.add('relTx-boot'); btc.spent.add('reserveC:0');                       // it really is on-chain
+  btc.walletTxs.add('relTx-boot'); btc.spent.add('reserveC:0');                       // broadcast in mempool (0-conf)
   __configureForTest({ state, seqrpc: seq.seqrpc, btcrpc: btc.btcrpc, seq: SEQ_CFG, btc: BTC_CFG });
 
   await reconcileOnBoot();
-  assert.equal(doneEntry(key).stage, 'done', 'placeholder resolved from chain (user got their BTC, record fixed)');
+  assert.equal(doneEntry(key).stage, 'broadcast', '0-conf broadcast release moves to broadcast stage');
+  assert.equal(doneEntry(key).txid, 'relTx-boot');
+
+  btc.confirmedTxs.add('relTx-boot');
+  await reconcileOnBoot();
+  assert.equal(doneEntry(key).stage, 'done', 'confirmed release completes to done');
   assert.equal(doneEntry(key).txid, 'relTx-boot');
 });
 

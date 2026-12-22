@@ -37,8 +37,9 @@ function freshState() { return { pegins: {}, pegouts: {}, done: {}, next_index: 
 // Models UTXOs, locks, coin selection and reissuance so the fund-safety guarantees are actually
 // exercised (not merely asserted around a no-op mock).
 //   sbtc:   [{ txid, vout, address, amount, asset, locked }]   — the wallet's SBTC outputs
-// getbalance counts every SBTC output (locked included, like bitcoind). listunspent reports them all
-// (locked outputs are still listed). sendtoaddress selects ONLY unlocked outputs, oldest first.
+// getbalance counts every SBTC output (locked included, like sequentiad). listunspent OMITS locked
+// outputs (matching sequentiad src/wallet/spend.cpp:287 `if (wallet.IsLockedCoin(...)) continue;`).
+// sendtoaddress selects ONLY unlocked outputs, oldest first.
 function makeSeqWallet({ sbtc = [] } = {}) {
   const node = { sbtc: sbtc.map((u) => ({ locked: false, asset: SBTC, ...u })), wallet: [], reissued: [], consumed: [], calls: {}, mint: 0 };
   node.find = (txid, vout) => node.sbtc.find((u) => u.txid === txid && u.vout === vout);
@@ -52,8 +53,21 @@ function makeSeqWallet({ sbtc = [] } = {}) {
       const [, , addrs, , opts] = params;                                  // [minconf, max, addrs, incWatch, {asset}]
       const wantAsset = opts && opts.asset;
       return node.sbtc
-        .filter((u) => (!wantAsset || u.asset === wantAsset) && (!addrs || !addrs.length || addrs.includes(u.address)))
-        .map((u) => ({ txid: u.txid, vout: u.vout, address: u.address, amount: u.amount, asset: u.asset })); // locked ARE listed
+        .filter((u) => !u.locked && (!wantAsset || u.asset === wantAsset) && (!addrs || !addrs.length || addrs.includes(u.address)))
+        .map((u) => ({ txid: u.txid, vout: u.vout, address: u.address, amount: u.amount, asset: u.asset }));
+    }
+    if (method === 'listlockunspent') {
+      return node.sbtc.filter((u) => u.locked).map((u) => ({ txid: u.txid, vout: u.vout }));
+    }
+    if (method === 'gettransaction') {
+      const [txid] = params;
+      const matching = node.sbtc.filter((u) => u.txid === txid);
+      if (!matching.length) throw new Error('Invalid or non-wallet transaction id');
+      return {
+        txid,
+        confirmations: 1,
+        details: matching.map((u) => ({ address: u.address, category: 'receive', amount: u.amount, vout: u.vout, asset: u.asset })),
+      };
     }
     if (method === 'lockunspent') {
       const [unlock, outpoints] = params;
@@ -93,7 +107,7 @@ function makeSeqWallet({ sbtc = [] } = {}) {
 
 // ---- Bitcoin node: peg-in deposits + reserve release ------------------------
 function makeBtcNode({ pegins = [], input = 'reserveUTXO' } = {}) {
-  const node = { pegins, input, decodeSeq: 0, walletTxs: new Set(), spent: new Set(), calls: {} };
+  const node = { pegins, input, decodeSeq: 0, walletTxs: new Set(), confirmedTxs: new Set(), spent: new Set(), calls: {} };
   node.btcrpc = async (method, params) => {
     node.calls[method] = (node.calls[method] || 0) + 1;
     if (method === 'listunspent') return node.pegins;                          // scanPegins: confirmed deposits
@@ -102,7 +116,7 @@ function makeBtcNode({ pegins = [], input = 'reserveUTXO' } = {}) {
     if (method === 'finalizepsbt') return { complete: true, hex: 'DEADBEEF' };
     if (method === 'decoderawtransaction') { node.decodeSeq++; return { txid: 'relTx-' + node.decodeSeq, vin: [{ txid: node.input, vout: 0 }] }; }
     if (method === 'sendrawtransaction') { const txid = 'relTx-' + node.decodeSeq; node.walletTxs.add(txid); node.spent.add(node.input + ':0'); return txid; }
-    if (method === 'gettransaction') { const id = params[0]; if (node.walletTxs.has(id)) return { txid: id }; throw new Error('Invalid or non-wallet transaction id'); }
+    if (method === 'gettransaction') { const id = params[0]; if (node.walletTxs.has(id)) return { txid: id, confirmations: node.confirmedTxs.has(id) ? 1 : 0 }; throw new Error('Invalid or non-wallet transaction id'); }
     if (method === 'gettxout') { return node.spent.has(params[0] + ':' + params[1]) ? null : { value: 1 }; }
     throw new Error('unexpected btc rpc ' + method);
   };
@@ -137,10 +151,18 @@ test('peg-in with a coexisting UNRELEASED peg-out return does not consume it; th
   assert.equal(seq.wallet[0].address, 'seqRcpt');
   assert.equal(seq.wallet[0].amount, 0.5, 'recipient credited 1:1');
 
-  // --- scanPegouts runs SECOND: the return survived, so the peg-out releases its reserve BTC ---
+  // --- scanPegouts runs SECOND: the return survived, so the peg-out broadcasts its reserve BTC ---
   await scanPegouts();
-  assert.equal(btc.walletTxs.size, 1, 'reserve BTC released for the peg-out (the return was never cannibalized)');
-  assert.ok(isCompleted(pegoutKey), 'peg-out completed — the user got their BTC');
+  assert.equal(btc.walletTxs.size, 1, 'reserve BTC broadcast for the peg-out (the return was never cannibalized)');
+  assert.equal(doneEntry(pegoutKey).stage, 'broadcast', 'tracked in broadcast state while 0-conf on Bitcoin');
+  assert.equal(isCompleted(pegoutKey), false, 'not marked done or float-recycled at 0-conf');
+  assert.equal((await earmarkedPegoutUtxos()).outpoints.length, 1, 'returned SBTC stays earmarked until BTC release confirms');
+
+  // --- once Bitcoin confirms the release, scanPegouts marks it done and frees the float ---
+  btc.confirmedTxs.add('relTx-1');
+  await scanPegouts();
+  assert.ok(isCompleted(pegoutKey), 'peg-out completed once confirmed on Bitcoin');
+  assert.equal((await earmarkedPegoutUtxos()).outpoints.length, 0, 'confirmed peg-out return is now recyclable float');
 });
 
 test('an already-RELEASED peg-out return is NOT earmarked and is still recyclable as float', async () => {
@@ -186,4 +208,43 @@ test('earmark scan failure fails closed — no peg-in credit, no cannibalization
   assert.equal(doneEntry(doneKey('btc', 'depTx3', 0)), undefined, 'sentinel cleared — nothing credited, retried next tick');
   assert.equal(seq.wallet.length, 0, 'no credit broadcast while earmarks are unknowable');
   assert.deepEqual(seq.reissued, [], 'no SBTC minted while blind to owed returns');
+});
+
+test('two consecutive peg-in credits while a peg-out return is locked never unlock or cannibalize the return', async () => {
+  const state = freshState();
+  state.pegins['depAddr1'] = { seq_recipient: 'seqRcpt1', created: 0 };
+  state.pegins['depAddr2'] = { seq_recipient: 'seqRcpt2', created: 0 };
+  state.pegins['depAddr3'] = { seq_recipient: 'seqRcpt3', created: 0 };
+  state.pegouts['retAddr'] = { btc_dest: 'btcDest', created: 0 };
+
+  // Wallet holds ONLY a 0.4 SBTC peg-out return. listunspent hides locked coins (like real sequentiad).
+  const seq = makeSeqWallet({ sbtc: [{ txid: 'retTx', vout: 0, address: 'retAddr', amount: 0.4 }] });
+  const btc = makeBtcNode({
+    pegins: [
+      { txid: 'dep1', vout: 0, address: 'depAddr1', amount: 0.5 },
+      { txid: 'dep2', vout: 0, address: 'depAddr2', amount: 0.3 },
+    ],
+    input: 'reserveMulti',
+  });
+  __configureForTest({ state, seqrpc: seq.seqrpc, btcrpc: btc.btcrpc, seq: SEQ_CFG, btc: BTC_CFG });
+
+  // Tick 1: TWO peg-in deposits are credited consecutively in the same scanPegins() loop.
+  await scanPegins();
+  assert.deepEqual(seq.reissued, [0.5, 0.3], 'both credits minted their full need without treating locked return as float');
+  assert.ok(!seq.consumed.includes('retTx:0'), 'second credit did NOT unlock and consume retTx:0');
+  assert.ok(seq.find('retTx', 0)?.locked, 'retTx:0 remains locked after both credits');
+
+  // Tick 2: A third deposit arrives on the next tick while retTx:0 is STILL locked.
+  btc.pegins.push({ txid: 'dep3', vout: 0, address: 'depAddr3', amount: 0.25 });
+  await scanPegins();
+  assert.deepEqual(seq.reissued, [0.5, 0.3, 0.25], 'third credit on next tick also kept retTx:0 locked and excluded');
+  assert.ok(!seq.consumed.includes('retTx:0'), 'retTx:0 survived across ticks');
+
+  // Now scanPegouts runs: discovers locked retTx:0, broadcasts release, and once confirmed frees float.
+  await scanPegouts();
+  assert.equal(btc.walletTxs.size, 1, 'locked peg-out return was still found and released by scanPegouts');
+  btc.confirmedTxs.add('relTx-1');
+  await scanPegouts();
+  assert.ok(isCompleted(doneKey('seq', 'retTx', 0)));
+  assert.equal(seq.find('retTx', 0)?.locked, false, 'completed peg-out return unlocked for future float recycling');
 });
