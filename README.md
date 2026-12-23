@@ -47,7 +47,14 @@ Design: [`DESIGN.md`](DESIGN.md).
   wallet as float, out of circulation, and is spent by the next peg-in before anything new is
   reissued.
 - `GET /status` → `pegins`, `pegouts`, `processed` counts, `reserve_btc`, `bridge_sbtc_balance`,
-  `sbtc_asset`, `reserve_addresses` (per-address reserve balances, checkable against any
+  `earmarked_pegout_sbtc` (SBTC held in peg-out returns whose BTC release has not confirmed, at
+  any confirmation depth: exactly what peg-in credits lock and may not recycle),
+  `free_sbtc_balance` (`bridge_sbtc_balance` minus that, floored at 0: the float a credit may
+  recycle before in-flight peg-in claims), `unreleased_pegout_sbtc` (everything still owed to
+  peg-outs, including any return no longer held as a wallet coin; equal to
+  `earmarked_pegout_sbtc` in normal operation), `pegout_returns_awaiting_release` and
+  `earmark_error` (these four figures are `null`, with the reason here, whenever the wallet
+  cannot be read; they are never reported as 0 on failure), `sbtc_asset`, `reserve_addresses` (per-address reserve balances, checkable against any
   explorer), `reserve_custody` (the live multisig descriptor) and `mint_limiter`: the covenant
   that holds SBTC's reissuance token (its instance, address, coin and state, the allowance per
   window, whether it is braked or recovered), followed on chain, and `token_atoms_in_wallet`,

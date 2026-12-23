@@ -569,6 +569,36 @@ async function earmarkedPegoutUtxos() {
   return { outpoints, sats };
 }
 
+// Read-only peg-out liability view for GET /status. `earmarkedSats` is exactly what scanPegins locks and
+// subtracts from the recyclable float (returns still held as wallet UTXOs). `unbackedSats` covers every
+// other unreleased peg-out the done-set knows about (pending, broadcast, pinned or quarantined) whose
+// return is no longer a wallet UTXO, so the total owed is never under-reported even if a return was
+// spent before its BTC release. An amount that cannot be resolved throws: /status then reports null
+// rather than a figure that might be short.
+async function pegoutLiabilities() {
+  const earmark = await earmarkedPegoutUtxos();
+  const counted = new Set(earmark.outpoints.map((o) => o.txid + ':' + o.vout));
+  let unbackedSats = 0, unbackedCount = 0;
+  for (const key of Object.keys(STATE.done)) {
+    const op = parseSeqDoneKey(key);
+    if (!op) continue;
+    const e = doneEntry(key);
+    if (!e || e.stage === 'done') continue;
+    if (counted.has(op.txid + ':' + op.vout)) continue;
+    let sats = e.sats !== undefined ? Number(e.sats) : NaN;
+    if (!Number.isFinite(sats) || sats <= 0) {
+      const tx = await seqrpc('gettransaction', [op.txid, true]);
+      const d = (tx?.details || []).find((x) => x && x.vout === op.vout && x.category === 'receive'
+        && x.asset === SEQ.sbtc_asset && STATE.pegouts[x.address]);
+      if (!d) throw new Error('cannot resolve unreleased peg-out amount for ' + key);
+      sats = sat(d.amount);
+    }
+    unbackedSats += sats;
+    unbackedCount++;
+  }
+  return { earmarkedSats: earmark.sats, earmarkedCount: earmark.outpoints.length, unbackedSats, unbackedCount };
+}
+
 // Lock every uncredited BTC deposit UTXO on bitcoind so peg-out `walletcreatefundedpsbt`
 // coin selection can never spend a 0..5 conf (or unanchored/pending) deposit before
 // `scanPegins` has credited its SBTC.
@@ -1303,6 +1333,16 @@ async function handleHttpRequest(req, res) {
       try {
         supply = await sbtcBalance();
       } catch {}
+      // SBTC owed to peg-outs awaiting BTC release. Any RPC failure reports null plus the reason, never 0.
+      let earmarked = null, unreleased = null, free = null, earmarkError = null, pegoutsAwaiting = null;
+      try {
+        const l = await pegoutLiabilities();
+        earmarked = Number(btcAmt(l.earmarkedSats));
+        unreleased = Number(btcAmt(l.earmarkedSats + l.unbackedSats));
+        pegoutsAwaiting = l.earmarkedCount + l.unbackedCount;
+        // Same float scanPegins may recycle (before in-flight peg-in claims), computed in whole sats.
+        if (supply !== null) free = Number(btcAmt(Math.max(0, sat(supply) - l.earmarkedSats)));
+      } catch (e) { earmarkError = String(e?.message || e); }
       let mintLimiter = null;
       if (LIMITER) {
         try {
@@ -1318,6 +1358,8 @@ async function handleHttpRequest(req, res) {
       return send(res, 200, { ok: true, pegins: Object.keys(STATE.pegins).length, pegouts: Object.keys(STATE.pegouts).length,
         mint_limiter: mintLimiter,
         processed: Object.keys(STATE.done).length, reserve_btc: reserve, bridge_sbtc_balance: supply,
+        earmarked_pegout_sbtc: earmarked, free_sbtc_balance: free, unreleased_pegout_sbtc: unreleased,
+        pegout_returns_awaiting_release: pegoutsAwaiting, earmark_error: earmarkError,
         sbtc_asset: SEQ?.sbtc_asset ?? null, reserve_addresses: reserveAddrs,
         reserve_custody: sanitizeDescriptor(BTC?.multisig_desc ?? null) });
     }
