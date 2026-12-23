@@ -53,8 +53,9 @@ Design: [`DESIGN.md`](DESIGN.md).
   recycle before in-flight peg-in claims), `unreleased_pegout_sbtc` (everything still owed to
   peg-outs, including any return no longer held as a wallet coin; equal to
   `earmarked_pegout_sbtc` in normal operation), `pegout_returns_awaiting_release` and
-  `earmark_error` (these four figures are `null`, with the reason here, whenever the wallet
-  cannot be read; they are never reported as 0 on failure), `sbtc_asset`, `reserve_addresses` (per-address reserve balances, checkable against any
+  `earmark_error` (these four figures are all `null`, with the reason here, whenever the SBTC
+  balance or the wallet cannot be read or returns a malformed result or amount; they are never
+  reported as 0 or as a partial set on failure), `sbtc_asset`, `reserve_addresses` (per-address reserve balances, checkable against any
   explorer), `reserve_custody` (the live multisig descriptor) and `mint_limiter`: the covenant
   that holds SBTC's reissuance token (its instance, address, coin and state, the allowance per
   window, whether it is braked or recovered), followed on chain, and `token_atoms_in_wallet`,

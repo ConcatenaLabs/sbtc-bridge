@@ -236,6 +236,22 @@ const err = (...a) => console.error(new Date().toISOString(), '[sbtc-bridge]', .
 const doneKey = (chain, txid, vout) => `${chain}:${txid}:${vout}`;
 const sat = (btc) => Math.round(Number(btc) * 1e8);       // BTC-float -> sats (both chains use 8dp)
 const btcAmt = (sats) => (Number(sats) / 1e8).toFixed(8); // sats -> 8dp string
+// Strict conversions for liability sums (peg-out earmark, /status): a malformed amount THROWS rather
+// than being coerced (Number(null) = 0, Number(true) = 1, NaN) into a short or bogus figure.
+const DECIMAL_RE = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+const showAmount = (v) => (typeof v === 'number' ? String(v) : JSON.stringify(v) ?? String(v));
+function strictSat(btc, what) {
+  const ok = (typeof btc === 'number' && Number.isFinite(btc)) || (typeof btc === 'string' && DECIMAL_RE.test(btc));
+  const s = ok ? sat(btc) : NaN;
+  if (!Number.isSafeInteger(s) || s <= 0) throw new Error(`invalid amount ${showAmount(btc)} for ${what}`);
+  return s;
+}
+function strictSats(sats, what) {
+  const ok = (typeof sats === 'number') || (typeof sats === 'string' && /^\d+$/.test(sats));
+  const s = ok ? Number(sats) : NaN;
+  if (!Number.isSafeInteger(s) || s <= 0) throw new Error(`invalid sats ${showAmount(sats)} for ${what}`);
+  return s;
+}
 const PEGIN_MARKER = (key) => 'sbtc-pegin:' + key;        // unique wallet comment stamped on each credit send
 
 // ---- reconciliation: did the irreversible action already broadcast? ---------
@@ -493,36 +509,45 @@ async function listPegoutUtxos({ minConf = 0, includeUnsafe = true } = {}) {
   const addrs = Object.keys(STATE.pegouts);
   if (!addrs.length) return [];
   const utxos = await seqrpc('listunspent', [minConf, 9999999, addrs, includeUnsafe, { asset: SEQ.sbtc_asset }]);
+  // A malformed result must never read as "no returns": that would under-earmark and free owed SBTC.
+  if (!Array.isArray(utxos)) throw new Error('listunspent returned a non-array result');
   const result = [];
   const seen = new Set();
-  for (const u of utxos || []) {
+  for (const u of utxos) {
+    if (!u || typeof u !== 'object') throw new Error('listunspent returned a malformed entry');
     if (u.asset !== SEQ.sbtc_asset || !STATE.pegouts[u.address]) continue;
     const k = `${u.txid}:${u.vout}`;
     if (seen.has(k)) continue;
     seen.add(k);
     result.push(u);
   }
-  let locked = [];
+  let locked;
   try {
-    locked = await seqrpc('listlockunspent', []) || [];
+    locked = await seqrpc('listlockunspent', []);
   } catch (e) {
     if (!isUnmockedRpcStubError(e)) throw e;
+    locked = [];
   }
+  if (!Array.isArray(locked)) throw new Error('listlockunspent returned a non-array result');
   for (const op of locked) {
-    if (!op || !op.txid || op.vout === undefined) continue;
+    if (!op || typeof op.txid !== 'string' || !op.txid || !Number.isInteger(op.vout) || op.vout < 0) {
+      throw new Error('listlockunspent returned a malformed outpoint');
+    }
     const k = `${op.txid}:${op.vout}`;
     if (seen.has(k)) continue;
     const tx = await seqrpc('gettransaction', [op.txid, true]);
-    if (!tx) continue;
+    if (!tx || typeof tx !== 'object' || !Array.isArray(tx.details)) {
+      throw new Error('gettransaction returned a malformed result for locked ' + k);
+    }
     const conf = Number(tx.confirmations ?? 1);
+    if (!Number.isFinite(conf)) throw new Error('gettransaction returned non-numeric confirmations for locked ' + k);
     if (conf < 0 || conf < minConf) continue;
     if (!includeUnsafe && (conf < 1 || tx.safe === false)) continue;
-    for (const d of tx.details || []) {
-      if (!d || d.vout !== op.vout || d.category !== 'receive') continue;
-      if (!STATE.pegouts[d.address] || d.asset !== SEQ.sbtc_asset) continue;
-      seen.add(k);
-      result.push({ txid: op.txid, vout: op.vout, address: d.address, amount: d.amount, asset: d.asset, confirmations: conf });
-    }
+    const d = tx.details.find((x) => x && x.vout === op.vout && x.category === 'receive'
+      && STATE.pegouts[x.address] && x.asset === SEQ.sbtc_asset);
+    if (!d) continue;                                        // locked, but not one of our peg-out returns
+    seen.add(k);
+    result.push({ txid: op.txid, vout: op.vout, address: d.address, amount: d.amount, asset: d.asset, confirmations: conf });
   }
   return result;
 }
@@ -557,14 +582,16 @@ async function earmarkedPegoutUtxos() {
   catch (e) { throw new Error('earmark scan failed (listunspent): ' + e.message); }
   const outpoints = [], seen = new Set();
   let sats = 0;
-  for (const u of utxos || []) {
+  for (const u of utxos) {
     if (u.asset !== SEQ.sbtc_asset) continue;
     if (!STATE.pegouts[u.address]) continue;                 // not one of our peg-out returns
     if (isCompleted(doneKey('seq', u.txid, u.vout))) continue; // confirmed BTC release -> free float, recyclable
     const k = u.txid + ':' + u.vout;
-    if (seen.has(k)) continue; seen.add(k);
+    if (seen.has(k)) continue;
+    const s = strictSat(u.amount, 'peg-out return ' + k);   // throws: never earmark a coerced/short amount
+    seen.add(k);
     outpoints.push({ txid: u.txid, vout: u.vout });
-    sats += sat(u.amount);
+    sats += s;
   }
   return { outpoints, sats };
 }
@@ -585,13 +612,18 @@ async function pegoutLiabilities() {
     const e = doneEntry(key);
     if (!e || e.stage === 'done') continue;
     if (counted.has(op.txid + ':' + op.vout)) continue;
-    let sats = e.sats !== undefined ? Number(e.sats) : NaN;
-    if (!Number.isFinite(sats) || sats <= 0) {
+    let sats;
+    if (e.sats !== undefined) {
+      sats = strictSats(e.sats, 'unreleased peg-out ' + key);
+    } else {
       const tx = await seqrpc('gettransaction', [op.txid, true]);
-      const d = (tx?.details || []).find((x) => x && x.vout === op.vout && x.category === 'receive'
+      if (!tx || typeof tx !== 'object' || !Array.isArray(tx.details)) {
+        throw new Error('gettransaction returned a malformed result for ' + key);
+      }
+      const d = tx.details.find((x) => x && x.vout === op.vout && x.category === 'receive'
         && x.asset === SEQ.sbtc_asset && STATE.pegouts[x.address]);
       if (!d) throw new Error('cannot resolve unreleased peg-out amount for ' + key);
-      sats = sat(d.amount);
+      sats = strictSat(d.amount, 'unreleased peg-out ' + key);
     }
     unbackedSats += sats;
     unbackedCount++;
@@ -1330,19 +1362,26 @@ async function handleHttpRequest(req, res) {
         reserveAddrs = [...per].map(([address, amount_btc]) => ({ address, amount_btc }))
           .sort((a, b) => b.amount_btc - a.amount_btc);
       } catch {}
+      let supplyError = null;
       try {
         supply = await sbtcBalance();
-      } catch {}
-      // SBTC owed to peg-outs awaiting BTC release. Any RPC failure reports null plus the reason, never 0.
+      } catch (e) { supplyError = String(e?.message || e); }
+      // SBTC owed to peg-outs awaiting BTC release. Any failure (the SBTC balance, the wallet scan or an
+      // unresolvable amount) reports all four figures as null plus the reason, never 0 or a partial set.
       let earmarked = null, unreleased = null, free = null, earmarkError = null, pegoutsAwaiting = null;
-      try {
-        const l = await pegoutLiabilities();
-        earmarked = Number(btcAmt(l.earmarkedSats));
-        unreleased = Number(btcAmt(l.earmarkedSats + l.unbackedSats));
-        pegoutsAwaiting = l.earmarkedCount + l.unbackedCount;
-        // Same float scanPegins may recycle (before in-flight peg-in claims), computed in whole sats.
-        if (supply !== null) free = Number(btcAmt(Math.max(0, sat(supply) - l.earmarkedSats)));
-      } catch (e) { earmarkError = String(e?.message || e); }
+      if (supplyError !== null) {
+        earmarkError = 'sbtc balance unavailable: ' + supplyError;
+      } else {
+        try {
+          const l = await pegoutLiabilities();
+          // Same float scanPegins may recycle (before in-flight peg-in claims), computed in whole sats.
+          const freeSats = Math.max(0, sat(supply) - l.earmarkedSats);
+          earmarked = Number(btcAmt(l.earmarkedSats));
+          unreleased = Number(btcAmt(l.earmarkedSats + l.unbackedSats));
+          pegoutsAwaiting = l.earmarkedCount + l.unbackedCount;
+          free = Number(btcAmt(freeSats));
+        } catch (e) { earmarkError = String(e?.message || e); }
+      }
       let mintLimiter = null;
       if (LIMITER) {
         try {
