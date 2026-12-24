@@ -38,7 +38,9 @@ const CFG_PATH = process.env.SBTC_BRIDGE_CONFIG || join(HERE, 'config.json');
 const STATE_PATH = process.env.SBTC_BRIDGE_STATE || join(HERE, 'state.json');
 
 const DEFAULT_BTC_MIN_CONF = 6;
+const DEFAULT_RELEASE_MIN_ANCHOR_DEPTH = 6;
 const DEFAULT_RELEASE_MIN_CONF = 1;
+const DEFAULT_REORG_FINAL_DEPTH = 100;
 const DEFAULT_MIN_PEGOUT_SATS = 10000;
 const HARD_DUST_FLOOR_SATS = 546;
 
@@ -48,12 +50,19 @@ const HARD_DUST_FLOOR_SATS = 546;
 // reconcile logic be unit-tested against a mock chain, with no live node and no config file.
 let STATE = { pegins: {}, pegouts: {}, done: {}, next_index: 0 };
 let SEQ = null, BTC = null, HTTPCFG = {};
-let SEQ_MIN_CONF = 1, BTC_MIN_CONF = DEFAULT_BTC_MIN_CONF, RELEASE_MIN_CONF = DEFAULT_RELEASE_MIN_CONF;
+let SEQ_MIN_CONF = 1, BTC_MIN_CONF = DEFAULT_BTC_MIN_CONF;
+let RELEASE_MIN_ANCHOR_DEPTH = DEFAULT_RELEASE_MIN_ANCHOR_DEPTH;
+let RELEASE_MIN_CONF = DEFAULT_RELEASE_MIN_CONF;
+let REORG_FINAL_DEPTH = DEFAULT_REORG_FINAL_DEPTH;
 let MIN_PEGOUT_SATS = DEFAULT_MIN_PEGOUT_SATS, POLL_MS = 15000;
 // Credit a deposit only once it is buried on Bitcoin's active chain and
 // Sequentia's Bitcoin anchor covers its block. On by default; unit tests whose
 // mock chains have no anchor turn it off via __configureForTest.
 let REQUIRE_ANCHOR = true;
+// Re-verify credited BTC deposits against Bitcoin's active chain so a deep reorg
+// or double-spend raises a critical alarm and halts further minting. Always on in
+// production; unit tests with minimal Bitcoin RPC stubs turn it off unless enabled.
+let VERIFY_CREDITED_DEPOSITS = true;
 let seqrpc = null, btcrpc = null;
 // The mint limiter (limiter.mjs), when `seq.mint_limiter` is configured: every
 // reissuance of SBTC is then a spend of the covenant that holds its token, and
@@ -69,11 +78,24 @@ function resolveBtcMinConf(btcCfg = {}) {
   return Math.max(floor, Math.trunc(n));
 }
 
+function resolveReleaseMinAnchorDepth(btcCfg = {}, btcMinConf = resolveBtcMinConf(btcCfg)) {
+  const allowLow = btcCfg?.allow_low_min_conf === true || btcCfg?.regtest === true || btcCfg?.network === 'regtest';
+  const floor = Math.max(allowLow ? 1 : DEFAULT_RELEASE_MIN_ANCHOR_DEPTH, btcMinConf);
+  const raw = btcCfg?.release_min_anchor_depth;
+  if (raw === undefined || raw === null) return floor;
+  const n = (typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '')) ? NaN : Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`btc.release_min_anchor_depth must be a positive integer (got ${JSON.stringify(raw)})`);
+  }
+  return Math.max(floor, n);
+}
+
 function resolveReleaseMinConf(btcCfg = {}) {
   if (btcCfg?.release_min_conf === undefined || btcCfg?.release_min_conf === null) {
     return DEFAULT_RELEASE_MIN_CONF;
   }
-  const n = Number(btcCfg.release_min_conf);
+  const raw = btcCfg.release_min_conf;
+  const n = (typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '')) ? NaN : Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) {
     throw new Error(`btc.release_min_conf must be a positive integer (got ${JSON.stringify(btcCfg.release_min_conf)})`);
   }
@@ -117,6 +139,7 @@ function assertSafeBtcConfig(btcCfg) {
       throw new Error(`refusing configuration with private key material in btc.${field}; use public xpub/tpub descriptors only`);
     }
   }
+  resolveReleaseMinAnchorDepth(btcCfg);
   resolveReleaseMinConf(btcCfg);
 }
 
@@ -195,8 +218,8 @@ function markBroadcast(key, txid, extra = {}) {
   };
   saveState();
 }
-function markDone(key, txid) {
-  STATE.done[key] = { stage: 'done', txid: String(txid), at: Math.floor(Date.now() / 1000) };
+function markDone(key, txid, extra = {}) {
+  STATE.done[key] = { stage: 'done', txid: String(txid), ...extra, at: Math.floor(Date.now() / 1000) };
   saveState();
 }
 function markQuarantined(key, reason, extra = {}) {
@@ -468,10 +491,6 @@ function isInvalidAddressError(e) {
   return /Invalid (?:Bitcoin )?address|Invalid destination/i.test(String(e?.message || ''));
 }
 
-function isUnmockedRpcStubError(e) {
-  return /^unexpected (?:seq |btc )?(?:rpc|call)?\b/i.test(String(e?.message || ''));
-}
-
 // ---- PEG-IN: real BTC deposit -> reissue SBTC 1:1 -----------------------------
 // A user asks for a deposit address bound to their validated Sequentia recipient. Repeated or
 // concurrent requests for the same recipient coalesce onto and reuse its active deposit address so
@@ -521,13 +540,7 @@ async function listPegoutUtxos({ minConf = 0, includeUnsafe = true } = {}) {
     seen.add(k);
     result.push(u);
   }
-  let locked;
-  try {
-    locked = await seqrpc('listlockunspent', []);
-  } catch (e) {
-    if (!isUnmockedRpcStubError(e)) throw e;
-    locked = [];
-  }
+  const locked = await seqrpc('listlockunspent', []);
   if (!Array.isArray(locked)) throw new Error('listlockunspent returned a non-array result');
   for (const op of locked) {
     if (!op || typeof op.txid !== 'string' || !op.txid || !Number.isInteger(op.vout) || op.vout < 0) {
@@ -672,33 +685,23 @@ async function discoverPeginDeposits(peginAddrs) {
     }
   };
 
-  let unspent = null;
-  try {
-    const all = await lockUncreditedBtcDeposits();
-    unspent = all.filter((u) => u.confirmations === undefined || Number(u.confirmations) >= BTC_MIN_CONF);
-  } catch (e) {
-    if (!isUnmockedRpcStubError(e)) throw e;
-    unspent = await btcrpc('listunspent', [BTC_MIN_CONF, 9999999, peginAddrs]);
-  }
+  const all = await lockUncreditedBtcDeposits();
+  const unspent = all.filter((u) => u.confirmations === undefined || Number(u.confirmations) >= BTC_MIN_CONF);
   for (const u of unspent || []) record(u);
 
-  try {
-    const txs = await btcrpc('listtransactions', ['*', 10000, 0, true]);
-    for (const t of txs || []) {
-      if (!t || t.category !== 'receive' || !STATE.pegins[t.address]) continue;
-      if (t.txid === undefined || t.vout === undefined) continue;
-      if (!(Number(t.confirmations ?? 0) >= BTC_MIN_CONF)) continue;
-      record({
-        txid: t.txid,
-        vout: t.vout,
-        address: t.address,
-        amount: t.amount,
-        confirmations: t.confirmations,
-        ...(t.blockhash ? { blockhash: t.blockhash } : {}),
-      });
-    }
-  } catch (e) {
-    if (!isUnmockedRpcStubError(e)) throw e;
+  const txs = await btcrpc('listtransactions', ['*', 10000, 0, true]);
+  for (const t of txs || []) {
+    if (!t || t.category !== 'receive' || !STATE.pegins[t.address]) continue;
+    if (t.txid === undefined || t.vout === undefined) continue;
+    if (!(Number(t.confirmations ?? 0) >= BTC_MIN_CONF)) continue;
+    record({
+      txid: t.txid,
+      vout: t.vout,
+      address: t.address,
+      amount: t.amount,
+      confirmations: t.confirmations,
+      ...(t.blockhash ? { blockhash: t.blockhash } : {}),
+    });
   }
 
   return [...byOutpoint.values()];
@@ -777,7 +780,251 @@ async function depositIsFinal(view, u) {
   }
 }
 
+function parseBtcDoneKey(key) {
+  const parts = key.split(':');
+  if (parts.length !== 3 || parts[0] !== 'btc') return null;
+  const vout = Number(parts[2]);
+  return Number.isInteger(vout) && vout >= 0 ? { txid: parts[1], vout } : null;
+}
+
+function triggerMintHalt(alarm) {
+  if (!STATE.mint_halt) {
+    STATE.mint_halt = { ...alarm, detected_at: Math.floor(Date.now() / 1000) };
+    saveState();
+  }
+  err(
+    'CRITICAL ALARM [MINT HALT]: credited deposit reorg detected —',
+    STATE.mint_halt.reason,
+    '| key:', STATE.mint_halt.key,
+    '| credit_txid:', STATE.mint_halt.credit_txid,
+    '| ALL FURTHER PEG-IN MINTING/CREDITING IS HALTED FOR OPERATOR INTERVENTION'
+  );
+  return STATE.mint_halt;
+}
+
+// Re-check completed BTC peg-in deposits against Bitcoin's active chain.
+// Entries are grouped by unique txid (one gettransaction per txid) and marked
+// `reorg_final: true` once verified on the active chain at >= REORG_FINAL_DEPTH
+// confirmations so old deposits are not re-queried on future ticks. While the
+// Bitcoin node is in IBD, catching up / reindexing below a deposit's recorded
+// height, or rescanning the wallet, minting pauses for the tick without
+// persisting a permanent STATE.mint_halt. On a synced, non-rescanning node,
+// unambiguous reorg/conflict evidence persists STATE.mint_halt and logs a
+// critical alarm so all further peg-in minting/crediting halts for operator
+// intervention. Unexpected RPC errors are logged and re-thrown (fail closed).
+async function checkCreditedDepositsForReorg() {
+  if (STATE.mint_halt) {
+    err(
+      'CRITICAL ALARM [MINT HALT]: minting remains halted due to credited deposit reorg —',
+      STATE.mint_halt.reason,
+      '| key:', STATE.mint_halt.key,
+      '| credit_txid:', STATE.mint_halt.credit_txid
+    );
+    return { ok: false, halted: true, alarm: STATE.mint_halt };
+  }
+
+  // Group unchecked completed BTC peg-in entries by unique txid.
+  const byTxid = new Map();
+  let maxRecordedHeight = -1;
+  let maxHeightKey = null;
+  for (const key of Object.keys(STATE.done)) {
+    const op = parseBtcDoneKey(key);
+    if (!op) continue;
+    const e = doneEntry(key);
+    if (!e || e.stage !== 'done' || e.reorg_final === true) continue;
+    let group = byTxid.get(op.txid);
+    if (!group) { group = []; byTxid.set(op.txid, group); }
+    group.push({ key, op, entry: e });
+    if (Number.isInteger(e.deposit_height) && e.deposit_height > maxRecordedHeight) {
+      maxRecordedHeight = e.deposit_height;
+      maxHeightKey = key;
+    }
+  }
+
+  if (byTxid.size === 0) {
+    return { ok: true, halted: false, checked: 0 };
+  }
+
+  // Verify the Bitcoin node is synced and the wallet is not mid-rescan before
+  // interpreting missing/unconfirmed deposits as a permanent reorg halt.
+  let chainInfo;
+  try {
+    chainInfo = await btcrpc('getblockchaininfo', []);
+  } catch (rpcErr) {
+    err('CRITICAL: failed to query Bitcoin blockchain info for credited deposit check:', rpcErr.message);
+    throw rpcErr;
+  }
+  const nodeBlocks = Number(chainInfo?.blocks);
+  const nodeHeaders = chainInfo?.headers !== undefined ? Number(chainInfo.headers) : null;
+  if (!chainInfo || chainInfo.initialblockdownload === true || !Number.isInteger(nodeBlocks) || nodeBlocks < 0) {
+    err('WARNING: Bitcoin node is in initial block download or syncing; pausing peg-in minting/crediting this tick without persisting mint_halt');
+    return { ok: false, halted: false, paused: true, reason: 'Bitcoin node in initial block download' };
+  }
+  if (nodeHeaders !== null && Number.isInteger(nodeHeaders) && nodeBlocks < nodeHeaders) {
+    err('WARNING: Bitcoin node blocks (' + nodeBlocks + ') lag headers (' + nodeHeaders + '); pausing peg-in minting/crediting this tick without persisting mint_halt');
+    return { ok: false, halted: false, paused: true, reason: `Bitcoin node syncing (${nodeBlocks}/${nodeHeaders})` };
+  }
+  if (maxRecordedHeight >= 0 && nodeBlocks < maxRecordedHeight) {
+    err('WARNING: Bitcoin node height', nodeBlocks, 'is below credited deposit', maxHeightKey, 'height', maxRecordedHeight, '(reindexing/syncing); pausing peg-in minting/crediting this tick without persisting mint_halt');
+    return { ok: false, halted: false, paused: true, reason: `Bitcoin node height ${nodeBlocks} below credited deposit height ${maxRecordedHeight}` };
+  }
+
+  let walletInfo;
+  try {
+    walletInfo = await btcrpc('getwalletinfo', []);
+  } catch (rpcErr) {
+    err('CRITICAL: failed to query Bitcoin wallet info for credited deposit check:', rpcErr.message);
+    throw rpcErr;
+  }
+  if (walletInfo && walletInfo.scanning && walletInfo.scanning !== false) {
+    err('WARNING: Bitcoin wallet is rescanning; pausing peg-in minting/crediting this tick without persisting mint_halt');
+    return { ok: false, halted: false, paused: true, reason: 'Bitcoin wallet rescanning' };
+  }
+
+  const verifiedBlocks = new Map();
+  let checked = 0;
+  let stateDirty = false;
+  const ensureMutableDoneEntry = (key, e) => {
+    const raw = STATE.done[key];
+    if (raw && typeof raw === 'object') return raw;
+    const obj = { stage: 'done', txid: String(e.txid), at: e.at ?? Math.floor(Date.now() / 1000) };
+    STATE.done[key] = obj;
+    return obj;
+  };
+
+  for (const [txid, items] of byTxid.entries()) {
+    const primary = items[0];
+    checked += items.length;
+
+    let tx;
+    try {
+      tx = await btcrpc('gettransaction', [txid]);
+    } catch (rpcErr) {
+      if (/Invalid or non-wallet transaction id/i.test(rpcErr.message)) {
+        const alarm = triggerMintHalt({
+          key: primary.key,
+          deposit_txid: txid,
+          deposit_vout: primary.op.vout,
+          credit_txid: primary.entry.txid,
+          reason: `credited deposit ${primary.key} is no longer present in Bitcoin wallet on synced node`,
+        });
+        return { ok: false, halted: true, alarm };
+      }
+      err('CRITICAL: failed to verify credited deposit', primary.key, 'against Bitcoin:', rpcErr.message);
+      throw rpcErr;
+    }
+
+    const conf = Number(tx?.confirmations ?? NaN);
+    if (!tx || !Number.isFinite(conf) || conf < 0) {
+      const alarm = triggerMintHalt({
+        key: primary.key,
+        deposit_txid: txid,
+        deposit_vout: primary.op.vout,
+        credit_txid: primary.entry.txid,
+        reason: `credited deposit ${primary.key} was conflicted or removed in a Bitcoin reorganization (confirmations=${tx?.confirmations})`,
+      });
+      return { ok: false, halted: true, alarm };
+    }
+    if (conf < 1 || !tx.blockhash) {
+      const alarm = triggerMintHalt({
+        key: primary.key,
+        deposit_txid: txid,
+        deposit_vout: primary.op.vout,
+        credit_txid: primary.entry.txid,
+        reason: `credited deposit ${primary.key} lost Bitcoin block confirmation on synced node (confirmations=${conf})`,
+      });
+      return { ok: false, halted: true, alarm };
+    }
+
+    let blockStatus = verifiedBlocks.get(tx.blockhash);
+    if (!blockStatus) {
+      let hdr;
+      try {
+        hdr = await btcrpc('getblockheader', [tx.blockhash]);
+      } catch (rpcErr) {
+        if (/Block not found/i.test(rpcErr.message)) {
+          blockStatus = { ok: false, reason: `credited deposit ${primary.key} block ${tx.blockhash} not found on Bitcoin node` };
+          verifiedBlocks.set(tx.blockhash, blockStatus);
+        } else {
+          err('CRITICAL: failed to verify credited deposit block header', tx.blockhash, 'for', primary.key + ':', rpcErr.message);
+          throw rpcErr;
+        }
+      }
+      if (!blockStatus) {
+        const hdrConf = Number(hdr?.confirmations ?? NaN);
+        if (!hdr || !Number.isFinite(hdrConf) || hdrConf < 1 || !Number.isInteger(hdr.height) || hdr.height < 0) {
+          blockStatus = { ok: false, reason: `credited deposit ${primary.key} block ${tx.blockhash} is off Bitcoin active chain (confirmations=${hdr?.confirmations})` };
+        } else {
+          let canonical;
+          try {
+            canonical = await btcrpc('getblockhash', [hdr.height]);
+          } catch (rpcErr) {
+            err('CRITICAL: failed to verify canonical Bitcoin block hash at height', hdr.height, 'for', primary.key + ':', rpcErr.message);
+            throw rpcErr;
+          }
+          if (canonical !== tx.blockhash) {
+            blockStatus = { ok: false, reason: `credited deposit ${primary.key} block ${tx.blockhash} was replaced by ${canonical} at height ${hdr.height}` };
+          } else {
+            blockStatus = { ok: true, height: hdr.height, confirmations: hdrConf };
+          }
+        }
+        verifiedBlocks.set(tx.blockhash, blockStatus);
+      }
+    }
+
+    if (!blockStatus.ok) {
+      const alarm = triggerMintHalt({
+        key: primary.key,
+        deposit_txid: txid,
+        deposit_vout: primary.op.vout,
+        credit_txid: primary.entry.txid,
+        reason: blockStatus.reason,
+      });
+      return { ok: false, halted: true, alarm };
+    }
+
+    const deeplyBuried = conf >= REORG_FINAL_DEPTH && blockStatus.confirmations >= REORG_FINAL_DEPTH;
+    for (const { key, entry } of items) {
+      if (entry.deposit_blockhash && tx.blockhash !== entry.deposit_blockhash) {
+        err(
+          'WARNING: credited deposit', key,
+          're-mined after Bitcoin reorganization from block', entry.deposit_blockhash,
+          'to', tx.blockhash, '(still confirmed on active chain, confirmations=' + conf + ')'
+        );
+        const obj = ensureMutableDoneEntry(key, entry);
+        obj.deposit_blockhash = tx.blockhash;
+        obj.deposit_height = blockStatus.height;
+        stateDirty = true;
+      }
+      if (deeplyBuried) {
+        const obj = ensureMutableDoneEntry(key, entry);
+        obj.deposit_blockhash = tx.blockhash;
+        obj.deposit_height = blockStatus.height;
+        obj.reorg_final = true;
+        stateDirty = true;
+      }
+    }
+  }
+
+  if (stateDirty) saveState();
+  return { ok: true, halted: false, checked };
+}
+
 async function scanPegins() {
+  if (STATE.mint_halt) {
+    err(
+      'CRITICAL ALARM [MINT HALT]: refusing peg-in minting/crediting —',
+      STATE.mint_halt.reason,
+      '| key:', STATE.mint_halt.key,
+      '| credit_txid:', STATE.mint_halt.credit_txid
+    );
+    return;
+  }
+  if (VERIFY_CREDITED_DEPOSITS) {
+    const reorgCheck = await checkCreditedDepositsForReorg();
+    if (!reorgCheck.ok) return;
+  }
+
   // Discover confirmed deposits across unspent outputs and wallet receive history.
   const peginAddrs = Object.keys(STATE.pegins);
   if (!peginAddrs.length) return;
@@ -795,9 +1042,11 @@ async function scanPegins() {
     if (!bind) continue;                                 // not a peg-in address (change/other)
     const sats = sat(u.amount);
     if (sats <= 0) continue;
+    let depositChainInfo = null;
     if (REQUIRE_ANCHOR) {
       const fin = await depositIsFinal(anchor, u);
       if (!fin.ok) continue;                             // not yet final/anchored on active chain
+      depositChainInfo = { deposit_blockhash: fin.blockhash, deposit_height: fin.height };
     } else if (u.confirmations !== undefined && !(Number(u.confirmations) >= BTC_MIN_CONF)) {
       continue;
     }
@@ -818,18 +1067,18 @@ async function scanPegins() {
       if (m === 'pending' || m === 'unknown') continue;
       if (m === 'absent') { clearSentinel(key); log('PEG-IN', key, 'limiter mint', pending.mint_txid, 'never landed; it is minted again'); continue; }
       const v = await verifyPeginCredit(key, pending);
-      if (v.status === 'confirmed') { markDone(key, v.txid); log('PEG-IN reconciled', key, 'already credited tx', v.txid); continue; }
+      if (v.status === 'confirmed') { markDone(key, v.txid, depositChainInfo || {}); log('PEG-IN reconciled', key, 'already credited tx', v.txid); continue; }
       if (v.status !== 'absent')    { err('PEG-IN reconcile inconclusive for', key, '-', v.reason, '(leaving pending, no retry)'); continue; }
       // Minted and confirmed, not yet sent: the send below delivers the already-minted SBTC.
     } else if (pending && pending.mint_txid) {
       // Bare reissueasset already minted for this deposit, but delivery failed before sendtoaddress
       // completed. Verify credit absence and retry delivery ONLY — never clear mint_txid or re-mint.
       const v = await verifyPeginCredit(key, pending);
-      if (v.status === 'confirmed') { markDone(key, v.txid); log('PEG-IN reconciled', key, 'already credited tx', v.txid); continue; }
+      if (v.status === 'confirmed') { markDone(key, v.txid, depositChainInfo || {}); log('PEG-IN reconciled', key, 'already credited tx', v.txid); continue; }
       if (v.status !== 'absent')    { err('PEG-IN reconcile inconclusive for', key, '-', v.reason, '(leaving pending, no retry)'); continue; }
     } else if (pending) {
       const v = await verifyPeginCredit(key, pending);
-      if (v.status === 'confirmed') { markDone(key, v.txid); log('PEG-IN reconciled', key, 'already credited tx', v.txid); continue; }
+      if (v.status === 'confirmed') { markDone(key, v.txid, depositChainInfo || {}); log('PEG-IN reconciled', key, 'already credited tx', v.txid); continue; }
       if (v.status !== 'absent')    { err('PEG-IN reconcile inconclusive for', key, '-', v.reason, '(leaving pending, no retry)'); continue; }
       clearSentinel(key);                                // positively never minted or broadcast -> safe to retry
     }
@@ -878,9 +1127,9 @@ async function scanPegins() {
       // response lost) is reconciled by comment instead of re-sent.
       const sendTxid = await seqrpc('sendtoaddress',
         [bind.seq_recipient, need, PEGIN_MARKER(key), '', false, true, null, 'unset', false, SEQ.sbtc_asset, true, null, SEQ.fee_asset]);
-      markDone(key, sendTxid);
+      markDone(key, sendTxid, depositChainInfo || {});
       // Unlock this deposit's BTC UTXO on bitcoind now that its SBTC credit is done, so it joins spendable reserve.
-      try { await btcrpc('lockunspent', [true, [{ txid: u.txid, vout: u.vout }]]); } catch (e) { if (!isUnmockedRpcStubError(e)) err('PEG-IN btc unlock note:', e.message); }
+      try { await btcrpc('lockunspent', [true, [{ txid: u.txid, vout: u.vout }]]); } catch (e) { err('PEG-IN btc unlock note:', e.message); }
       log('PEG-IN', u.txid + ':' + u.vout, btcAmt(sats), 'BTC ->', sats, 'SBTC to', bind.seq_recipient, 'tx', sendTxid);
     } catch (e) {
       if (e.waiting && !doneEntry(key)?.mint_txid) { clearSentinel(key); log('PEG-IN', key, 'waits:', e.message); continue; }
@@ -889,7 +1138,7 @@ async function scanPegins() {
         // A limiter mint whose broadcast or post-confirm delivery errored: check if credit already broadcast,
         // otherwise preserve mint_txid so next scan reconciles without minting again.
         const v = await verifyPeginCredit(key, cur);
-        if (v.status === 'confirmed') { markDone(key, v.txid); err('PEG-IN', key, 'RPC errored but credit DID broadcast — recorded tx', v.txid); continue; }
+        if (v.status === 'confirmed') { markDone(key, v.txid, depositChainInfo || {}); err('PEG-IN', key, 'RPC errored but credit DID broadcast — recorded tx', v.txid); continue; }
         if (v.status === 'absent' && isInvalidAddressError(e)) {
           markQuarantined(key, e.message);
           err('PEG-IN', key, 'invalid recipient after limiter mint — quarantined:', e.message);
@@ -901,7 +1150,7 @@ async function scanPegins() {
       // Ambiguous: the send may already have broadcast. Do NOT delete the sentinel blindly — verify.
       const v = await verifyPeginCredit(key, cur);
       if (v.status === 'confirmed') {
-        markDone(key, v.txid);
+        markDone(key, v.txid, depositChainInfo || {});
         err('PEG-IN', key, 'RPC errored but credit DID broadcast — recorded tx', v.txid);
       } else if (cur?.mint_txid) {
         if (v.status === 'absent' && isInvalidAddressError(e)) {
@@ -928,8 +1177,9 @@ async function scanPegins() {
 // ---- PEG-OUT: SBTC returned -> release reserve BTC 1:1 ------------------------
 // A user asks for a fresh Sequentia address bound to their validated Bitcoin destination. When SBTC
 // lands there (in an explicitly finalized Sequentia block whose Bitcoin anchor is buried to
-// btc.min_conf), we release reserve BTC (minus the Bitcoin fee) and track the transaction in
-// 'broadcast' until confirmed on Bitcoin before marking 'done' and recycling the returned SBTC float.
+// btc.release_min_anchor_depth, >= btc.min_conf), we release reserve BTC (minus the Bitcoin fee) and
+// track the transaction in 'broadcast' until confirmed on Bitcoin before marking 'done' and recycling
+// the returned SBTC float.
 async function newPegoutAddress(btcDest) {
   const cleanDest = await validateBtcDestination(btcDest);
   const addr = await seqrpc('getnewaddress', ['pegout:' + cleanDest]);
@@ -943,12 +1193,13 @@ async function newPegoutAddress(btcDest) {
 // Per Sequentia's activated PoS finality rules, value release requires ALL FIVE
 // explicit finality fields together on the return's block header:
 //  - `posfinal === true`
-//  - `anchordepth >= btc.min_conf` (positive safe integer)
+//  - `anchordepth >= minDepth` (positive safe integer)
 //  - `anchorstatus === 'standing'`
 //  - `chain_operational === true`
 //  - `unresolvedconflict === false`
 // alongside an active-chain Bitcoin anchor (`getblockhash(height) === anchorhash`)
-// buried to `btc.min_conf`. Missing finality fields fail closed with a warning.
+// buried to `minDepth = max(btc.min_conf, btc.release_min_anchor_depth)`. Missing
+// finality fields fail closed with a warning.
 async function returnIsFinal(view, txid) {
   if (!view || !view.ok) return { ok: false, reason: 'anchor ' + (view ? view.reason : 'unread') };
   try {
@@ -970,7 +1221,7 @@ async function returnIsFinal(view, txid) {
       err('PEG-OUT finality warning: block', tx.blockhash, 'lacks explicit finality fields (posfinal, anchordepth, anchorstatus, chain_operational, unresolvedconflict); holding release');
       return { ok: false, reason: 'return block lacks explicit Sequentia finality fields' };
     }
-    const minDepth = Math.max(1, BTC_MIN_CONF);
+    const minDepth = Math.max(1, BTC_MIN_CONF, RELEASE_MIN_ANCHOR_DEPTH);
     if (hdr.posfinal !== true) return { ok: false, reason: 'return block is not posfinal' };
     if (hdr.unresolvedconflict !== false) return { ok: false, reason: 'return block has an unresolved finality conflict' };
     if (hdr.chain_operational !== true) return { ok: false, reason: 'Sequentia chain is not operational' };
@@ -1014,7 +1265,7 @@ async function unlockCompletedPegoutReturn(key) {
     await seqrpc('lockunspent', [true, [op]]);
     lastLockedPegoutOutpoints = lastLockedPegoutOutpoints.filter((x) => !(x.txid === op.txid && x.vout === op.vout));
   } catch (e) {
-    if (!isUnmockedRpcStubError(e)) err('PEG-OUT seq unlock note:', e.message);
+    err('PEG-OUT seq unlock note:', e.message);
   }
 }
 
@@ -1105,8 +1356,7 @@ async function scanPegouts() {
       // Lock any uncredited BTC deposits on bitcoind right before coin selection so
       // walletcreatefundedpsbt can never spend a <min_conf (or uncredited) deposit.
       if (Object.keys(STATE.pegins).length) {
-        try { await lockUncreditedBtcDeposits(); }
-        catch (e) { if (!isUnmockedRpcStubError(e)) throw e; }
+        await lockUncreditedBtcDeposits();
       }
       const psbtInputs = pinnedInputs ? pinnedInputs.map((i) => ({ txid: i.txid, vout: i.vout })) : [];
       const psbtOpts = {
@@ -1204,12 +1454,13 @@ async function pegInStatus(addr) {
       });
     }
   }
-  // Where Sequentia's Bitcoin anchor stands: a confirmed deposit is credited
-  // once the anchor reaches its block (see anchorView).
+  // Where Sequentia's Bitcoin anchor stands: a deposit buried to min_conf on
+  // Bitcoin's active chain is credited once the anchor reaches its block.
   const anchor = REQUIRE_ANCHOR ? await anchorView() : null;
   return {
     deposit_address: addr, seq_recipient: bind.seq_recipient, created: bind.created, min_conf: BTC_MIN_CONF,
     anchor_height: anchor && anchor.ok ? anchor.anchorHeight : null, btc_tip: anchor && anchor.ok ? anchor.tip : null,
+    mint_halted: Boolean(STATE.mint_halt),
     deposits,
   };
 }
@@ -1231,7 +1482,10 @@ async function pegOutStatus(addr) {
       });
     }
   }
-  return { sbtc_address: addr, btc_dest: bind.btc_dest, created: bind.created, min_conf: SEQ_MIN_CONF, returns };
+  return {
+    sbtc_address: addr, btc_dest: bind.btc_dest, created: bind.created,
+    min_conf: SEQ_MIN_CONF, release_min_anchor_depth: RELEASE_MIN_ANCHOR_DEPTH, returns,
+  };
 }
 
 // ---- boot reconcile ---------------------------------------------------------
@@ -1300,6 +1554,9 @@ async function reconcileOnBoot() {
     }
   }
   if (pend) log('boot reconcile: examined', pend, 'in-flight entr' + (pend === 1 ? 'y' : 'ies'));
+  if (STATE.mint_halt || VERIFY_CREDITED_DEPOSITS) {
+    await checkCreditedDepositsForReorg();
+  }
 }
 
 // ---- HTTP API ---------------------------------------------------------------
@@ -1336,6 +1593,13 @@ async function handleHttpRequest(req, res) {
     if (!checkBearerAuth(req.headers.authorization, HTTPCFG.token)) return send(res, 401, { ok: false, error: 'unauthorized' });
     const url = new URL(req.url, 'http://x');
     if (req.method === 'POST' && url.pathname === '/pegin') {
+      if (STATE.mint_halt) {
+        return send(res, 503, {
+          ok: false,
+          error: 'peg-in minting halted due to credited deposit reorganization',
+          mint_halted: true,
+        });
+      }
       const b = await readBody(req);
       if (!b || typeof b.seq_recipient !== 'string' || !b.seq_recipient.trim()) return send(res, 400, { ok: false, error: 'seq_recipient required' });
       return send(res, 200, { ok: true, deposit_address: await newPeginAddress(b.seq_recipient) });
@@ -1396,6 +1660,8 @@ async function handleHttpRequest(req, res) {
       }
       return send(res, 200, { ok: true, pegins: Object.keys(STATE.pegins).length, pegouts: Object.keys(STATE.pegouts).length,
         mint_limiter: mintLimiter,
+        mint_halted: Boolean(STATE.mint_halt),
+        mint_halt: STATE.mint_halt || null,
         processed: Object.keys(STATE.done).length, reserve_btc: reserve, bridge_sbtc_balance: supply,
         earmarked_pegout_sbtc: earmarked, free_sbtc_balance: free, unreleased_pegout_sbtc: unreleased,
         pegout_returns_awaiting_release: pegoutsAwaiting, earmark_error: earmarkError,
@@ -1441,9 +1707,12 @@ function main() {
   assertSafeBtcConfig(BTC);
   SEQ_MIN_CONF = Math.max(1, Number(SEQ.min_conf ?? 1));
   BTC_MIN_CONF = resolveBtcMinConf(BTC);
+  RELEASE_MIN_ANCHOR_DEPTH = resolveReleaseMinAnchorDepth(BTC, BTC_MIN_CONF);
   RELEASE_MIN_CONF = resolveReleaseMinConf(BTC);
   MIN_PEGOUT_SATS = resolveMinPegoutSats(BTC);
   REQUIRE_ANCHOR = BTC.require_anchor ?? true;
+  VERIFY_CREDITED_DEPOSITS = true;
+  REORG_FINAL_DEPTH = DEFAULT_REORG_FINAL_DEPTH;
   POLL_MS = Number(CFG.poll_ms || 15000);
   seqrpc = (m, p) => rpc(SEQ.rpc, m, p, SEQ.wallet);
   btcrpc = (m, p) => rpc(BTC.rpc, m, p, BTC.wallet);
@@ -1452,7 +1721,11 @@ function main() {
   STATE = loadState();
   server.listen(HTTPCFG.port || 9987, HTTPCFG.host || '127.0.0.1', async () => {
     log('listening http://' + (HTTPCFG.host || '127.0.0.1') + ':' + (HTTPCFG.port || 9987),
-        '| SBTC', SEQ.sbtc_asset, '| poll', POLL_MS + 'ms', '| btc min-conf', BTC_MIN_CONF, '| seq min-conf', SEQ_MIN_CONF);
+        '| SBTC', SEQ.sbtc_asset, '| poll', POLL_MS + 'ms', '| btc min-conf', BTC_MIN_CONF,
+        '| release anchor-depth', RELEASE_MIN_ANCHOR_DEPTH, '| seq min-conf', SEQ_MIN_CONF);
+    if (!REQUIRE_ANCHOR) {
+      err('WARNING: btc.require_anchor is false; Bitcoin anchor and finality checks are disabled');
+    }
     // Reconcile crash-left placeholders against the chain BEFORE the first scan, so a wedged peg is
     // completed (or safely re-armed) rather than stuck, and nothing is ever double-actioned.
     await ensureWalletLoaded(SEQ.rpc, SEQ.wallet, 'Sequentia');
@@ -1488,6 +1761,18 @@ function __configureForTest(opts = {}) {
   if (opts.seqMinConf !== undefined) SEQ_MIN_CONF = Number(opts.seqMinConf);
   if (opts.btcMinConf !== undefined) BTC_MIN_CONF = Math.max(1, Math.trunc(Number(opts.btcMinConf)));
   else BTC_MIN_CONF = resolveBtcMinConf(opts.btc);
+  if (opts.releaseMinAnchorDepth !== undefined) {
+    RELEASE_MIN_ANCHOR_DEPTH = resolveReleaseMinAnchorDepth(
+      { ...(opts.btc || {}), allow_low_min_conf: true, release_min_anchor_depth: opts.releaseMinAnchorDepth },
+      BTC_MIN_CONF
+    );
+  } else if (opts.btc && opts.btc.release_min_anchor_depth !== undefined && opts.btc.release_min_anchor_depth !== null) {
+    RELEASE_MIN_ANCHOR_DEPTH = resolveReleaseMinAnchorDepth(opts.btc, BTC_MIN_CONF);
+  } else if (opts.btcMinConf !== undefined) {
+    RELEASE_MIN_ANCHOR_DEPTH = BTC_MIN_CONF;
+  } else {
+    RELEASE_MIN_ANCHOR_DEPTH = resolveReleaseMinAnchorDepth(opts.btc, BTC_MIN_CONF);
+  }
   RELEASE_MIN_CONF = resolveReleaseMinConf(
     opts.releaseMinConf !== undefined ? { release_min_conf: opts.releaseMinConf } : opts.btc
   );
@@ -1495,15 +1780,19 @@ function __configureForTest(opts = {}) {
     opts.minPegoutSats !== undefined ? { min_pegout_sats: opts.minPegoutSats } : opts.btc
   );
   REQUIRE_ANCHOR = opts.requireAnchor ?? false;
+  VERIFY_CREDITED_DEPOSITS = opts.verifyCreditedDeposits ?? opts.requireAnchor ?? false;
+  REORG_FINAL_DEPTH = opts.reorgFinalDepth !== undefined
+    ? Math.max(1, Math.trunc(Number(opts.reorgFinalDepth)))
+    : DEFAULT_REORG_FINAL_DEPTH;
   LIMITER = opts.limiter ?? null;
 }
 
 export {
-  scanPegins, scanPegouts, reconcileOnBoot,
+  scanPegins, scanPegouts, reconcileOnBoot, checkCreditedDepositsForReorg,
   verifyPeginCredit, verifyPegoutRelease, earmarkedPegoutUtxos,
   pegInStatus, pegOutStatus, anchorView, anchorCovers, depositIsFinal, returnIsFinal,
   newPeginAddress, newPegoutAddress, sbtcBalance,
-  resolveBtcMinConf, resolveReleaseMinConf, resolveMinPegoutSats,
+  resolveBtcMinConf, resolveReleaseMinAnchorDepth, resolveReleaseMinConf, resolveMinPegoutSats,
   descriptorHasPrivateKey, sanitizeDescriptor, assertSafeBtcConfig,
   handleHttpRequest,
   doneEntry, isCompleted, isQuarantined, doneKey, PEGIN_MARKER,

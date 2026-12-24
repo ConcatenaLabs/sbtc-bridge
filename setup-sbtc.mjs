@@ -82,75 +82,112 @@ function isStrongToken(t) {
 
 const EXT_PRV_RE = /(?<![A-Za-z0-9])[xyzuvtXYZUV]prv[1-9A-HJ-NP-Za-km-z]{4,}/;
 const WIF_PRV_RE = /(?<![1-9A-HJ-NP-Za-km-z])(?:5[HJK][1-9A-HJ-NP-Za-km-z]{49}|[KLc][1-9A-HJ-NP-Za-km-z]{51}|9[1-9A-HJ-NP-Za-km-z]{50})(?![1-9A-HJ-NP-Za-km-z])/;
+const EXT_PRV_GLOBAL_RE = new RegExp(EXT_PRV_RE.source, 'g');
+const WIF_PRV_GLOBAL_RE = new RegExp(WIF_PRV_RE.source, 'g');
+const CHECKSUM_RE = /^[0-9a-z]{8}$/i;
 function hasPrivateKey(desc) {
   return typeof desc === 'string' && (EXT_PRV_RE.test(desc) || WIF_PRV_RE.test(desc));
 }
+function redactPrivateKeys(text) {
+  return String(text ?? '')
+    .replace(EXT_PRV_GLOBAL_RE, '[REDACTED]')
+    .replace(WIF_PRV_GLOBAL_RE, '[REDACTED]');
+}
 
-async function ensureWallet(rpcFn, name, opts) {
+async function ensureWallet(rpcFn, name, opts, logFn = log) {
   const wallets = await rpcFn('listwallets', []).catch(() => []);
-  if (wallets.includes(name)) { log('wallet', name, 'already loaded'); return; }
-  try { await rpcFn('loadwallet', [name]); log('loaded wallet', name); return; }
+  if (wallets.includes(name)) { logFn('wallet', name, 'already loaded'); return; }
+  try { await rpcFn('loadwallet', [name]); logFn('loaded wallet', name); return; }
   catch { /* not created yet */ }
   await rpcFn('createwallet', opts);
-  log('created wallet', name);
+  logFn('created wallet', name);
+}
+
+function parsePrivateBranch(desc, walletName) {
+  // Extract the [origin]xprv.../0/* core so we can compose a multisig branch (drop the wrapping wpkh()).
+  const m = typeof desc === 'string' && desc.match(/\((\[[^\]]+\][^)]*?)\)/);
+  if (!m) throw new Error('could not parse key from private descriptor in ' + walletName);
+  const branch = m[1].replace(/\/0\/\*/, '/*');
+  if (!hasPrivateKey(branch)) {
+    throw new Error('descriptor branch in ' + walletName + ' does not contain a private key');
+  }
+  return branch;
 }
 
 // ---- 1. Bitcoin reserve multisig ------------------------------------------------
-async function setupReserve(existing) {
-  await ensureWallet(btc, BTC_WALLET,
-    // descriptor wallet, NOT blank, can hold private keys, disable auto-avoid so change control is explicit
-    [BTC_WALLET, false, false, '', false, true, true]);
+async function setupReserve(existing, { btcRpc = btc, wallet = BTC_WALLET, logFn = log } = {}) {
+  try {
+    await ensureWallet(btcRpc, wallet,
+      // descriptor wallet, NOT blank, can hold private keys, disable auto-avoid so change control is explicit
+      [wallet, false, false, '', false, true, true], logFn);
 
-  if (existing && existing.multisig_desc && existing.change_addr) {
-    if (hasPrivateKey(existing.multisig_desc)) {
-      const pubInfo = await btc('getdescriptorinfo', [existing.multisig_desc]);
-      if (hasPrivateKey(pubInfo.descriptor)) throw new Error('could not strip private keys from existing multisig_desc');
-      log('converted existing multisig_desc to public descriptor form');
-      return { multisig_desc: pubInfo.descriptor, change_addr: existing.change_addr };
+    if (existing && existing.multisig_desc && existing.change_addr) {
+      if (hasPrivateKey(existing.multisig_desc)) {
+        const pubInfo = await btcRpc('getdescriptorinfo', [existing.multisig_desc]);
+        if (!pubInfo || typeof pubInfo.descriptor !== 'string' || !pubInfo.descriptor || hasPrivateKey(pubInfo.descriptor)) {
+          throw new Error('could not strip private keys from existing multisig_desc');
+        }
+        logFn('converted existing multisig_desc to public descriptor form');
+        return { multisig_desc: pubInfo.descriptor, change_addr: existing.change_addr };
+      }
+      logFn('reusing reserve descriptor from config.json');
+      return { multisig_desc: existing.multisig_desc, change_addr: existing.change_addr };
     }
-    log('reusing reserve descriptor from config.json');
-    return { multisig_desc: existing.multisig_desc, change_addr: existing.change_addr };
+
+    // Generate three independent key branches. For a testnet bridge we run all operators, so we
+    // simply mint three HD seeds via throwaway wallets and read their private descriptors.
+    const branches = [];
+    for (let i = 0; i < 3; i++) {
+      const w = wallet + '-op' + (i + 1);
+      await ensureWallet(btcRpc, w, [w, false, false, '', false, true, true], logFn);
+      const descs = await btcRpc('listdescriptors', [true], w);       // include private keys
+      // Pick the external (0/*) wpkh/pkh branch and reduce it to its key origin -> xprv/*.
+      const d = (descs.descriptors || []).find((x) => /pkh\(/.test(x.desc) && x.desc.includes('/0/'));
+      if (!d) throw new Error('no usable private descriptor in ' + w);
+      branches.push(parsePrivateBranch(d.desc, w));
+    }
+
+    const inner = `wsh(sortedmulti(2,${branches.join(',')}))`;
+    const info = await btcRpc('getdescriptorinfo', [inner]);
+    const publicDesc = info?.descriptor;                            // public xpub/tpub canonical form + checksum
+    if (typeof publicDesc !== 'string' || !publicDesc) {
+      throw new Error('getdescriptorinfo returned no public descriptor');
+    }
+    if (hasPrivateKey(publicDesc)) throw new Error('getdescriptorinfo returned private key material in public descriptor');
+    if (typeof info.checksum !== 'string' || !CHECKSUM_RE.test(info.checksum)) {
+      throw new Error('getdescriptorinfo returned invalid checksum for external reserve descriptor');
+    }
+    const privExtDesc = `${inner}#${info.checksum}`;
+    if (!hasPrivateKey(privExtDesc)) throw new Error('external reserve import descriptor lost private key material');
+
+    const intInner = inner.replace(/\/\*/g, '/1/*');
+    const intInfo = await btcRpc('getdescriptorinfo', [intInner]);
+    if (typeof intInfo?.checksum !== 'string' || !CHECKSUM_RE.test(intInfo.checksum)) {
+      throw new Error('getdescriptorinfo returned invalid checksum for internal reserve descriptor');
+    }
+    const privIntDesc = `${intInner}#${intInfo.checksum}`;
+    if (!hasPrivateKey(privIntDesc)) throw new Error('internal reserve import descriptor lost private key material');
+
+    // Import the private multisig descriptors (ranged, external + internal) into the reserve wallet
+    // so it can watch deposits AND sign releases on testnet, while persisting ONLY the public
+    // descriptor (publicDesc) to config.json so no private key ever enters config or /status.
+    const imported = await btcRpc('importdescriptors', [[
+      { desc: privExtDesc, range: [0, 9999], timestamp: 'now', active: true, internal: false },
+      { desc: privIntDesc, range: [0, 9999], timestamp: 'now', active: true, internal: true },
+    ]], wallet);
+    if (!Array.isArray(imported) || imported.length !== 2) {
+      throw new Error('importdescriptors returned unexpected response');
+    }
+    for (const r of imported) {
+      if (!r || !r.success) throw new Error('importdescriptors failed: ' + redactPrivateKeys(JSON.stringify(r?.error || r)));
+    }
+
+    const change_addr = await btcRpc('getnewaddress', ['reserve-change'], wallet);
+    logFn('reserve multisig ready; sample change addr', change_addr);
+    return { multisig_desc: publicDesc, change_addr };
+  } catch (e) {
+    throw new Error(redactPrivateKeys(e?.message || e));
   }
-
-  // Generate three independent key branches. For a testnet bridge we run all operators, so we
-  // simply mint three HD seeds via throwaway wallets and read their private descriptors.
-  const branches = [];
-  for (let i = 0; i < 3; i++) {
-    const w = BTC_WALLET + '-op' + (i + 1);
-    await ensureWallet(btc, w, [w, false, false, '', false, true, true]);
-    const descs = await btc('listdescriptors', [true], w);       // include private keys
-    // Pick the external (0/*) wpkh/pkh branch and reduce it to its key origin -> xprv/*.
-    const d = (descs.descriptors || []).find((x) => /pkh\(/.test(x.desc) && x.desc.includes('/0/'));
-    if (!d) throw new Error('no usable private descriptor in ' + w);
-    // Extract the [origin]xprv.../0/* core so we can compose a multisig branch (drop the wrapping wpkh()).
-    const m = d.desc.match(/\((\[[^\]]+\][^)]*?)\)/);
-    if (!m) throw new Error('could not parse key from descriptor: ' + d.desc);
-    branches.push(m[1].replace(/\/0\/\*/, '/*'));
-  }
-
-  const inner = `wsh(sortedmulti(2,${branches.join(',')}))`;
-  const info = await btc('getdescriptorinfo', [inner]);
-  const publicDesc = info.descriptor;                            // public xpub/tpub canonical form + checksum
-  if (hasPrivateKey(publicDesc)) throw new Error('getdescriptorinfo returned private key material in public descriptor');
-  const privExtDesc = `${inner}#${info.checksum}`;
-  const intInner = inner.replace(/\/\*/g, '/1/*');
-  const intInfo = await btc('getdescriptorinfo', [intInner]);
-  const privIntDesc = `${intInner}#${intInfo.checksum}`;
-
-  // Import the private multisig descriptors (ranged, external + internal) into the reserve wallet
-  // so it can watch deposits AND sign releases on testnet, while persisting ONLY the public
-  // descriptor (publicDesc) to config.json so no private key ever enters config or /status.
-  const imported = await btc('importdescriptors', [[
-    { desc: privExtDesc, range: [0, 9999], timestamp: 'now', active: true, internal: false },
-    { desc: privIntDesc, range: [0, 9999], timestamp: 'now', active: true, internal: true },
-  ]], BTC_WALLET);
-  for (const r of imported || []) {
-    if (!r || !r.success) throw new Error('importdescriptors failed: ' + JSON.stringify(r?.error || r));
-  }
-
-  const change_addr = await btc('getnewaddress', ['reserve-change'], BTC_WALLET);
-  log('reserve multisig ready; sample change addr', change_addr);
-  return { multisig_desc: publicDesc, change_addr };
 }
 
 // ---- 2. Sequentia SBTC asset ----------------------------------------------------
@@ -186,10 +223,23 @@ function buildConfig(existing, reserve, sbtc_asset, warnFn = log) {
   const minPegoutSats = Number.isFinite(rawMinPegout) ? Math.max(546, Math.trunc(rawMinPegout)) : 10000;
 
   if (exBtc.release_min_conf !== undefined && exBtc.release_min_conf !== null) {
-    const rmc = Number(exBtc.release_min_conf);
+    const rawRmc = exBtc.release_min_conf;
+    const rmc = (typeof rawRmc === 'boolean' || (typeof rawRmc === 'string' && rawRmc.trim() === '')) ? NaN : Number(rawRmc);
     if (!Number.isSafeInteger(rmc) || rmc < 1) {
       throw new Error(`existing btc.release_min_conf must be a positive integer (got ${JSON.stringify(exBtc.release_min_conf)})`);
     }
+  }
+
+  let releaseMinAnchorDepth;
+  if (exBtc.release_min_anchor_depth !== undefined && exBtc.release_min_anchor_depth !== null) {
+    const rawRmad = exBtc.release_min_anchor_depth;
+    const rmad = (typeof rawRmad === 'boolean' || (typeof rawRmad === 'string' && rawRmad.trim() === '')) ? NaN : Number(rawRmad);
+    if (!Number.isSafeInteger(rmad) || rmad < 1) {
+      throw new Error(`existing btc.release_min_anchor_depth must be a positive integer (got ${JSON.stringify(exBtc.release_min_anchor_depth)})`);
+    }
+    releaseMinAnchorDepth = Math.max(btcMinConf, rmad);
+  } else {
+    releaseMinAnchorDepth = allowLowMinConf ? Math.max(btcMinConf, 1) : Math.max(btcMinConf, 12);
   }
 
   let httpToken = exHttp.token;
@@ -217,6 +267,7 @@ function buildConfig(existing, reserve, sbtc_asset, warnFn = log) {
       multisig_desc: reserve.multisig_desc,
       change_addr: reserve.change_addr,
       min_conf: btcMinConf,
+      release_min_anchor_depth: releaseMinAnchorDepth,
       min_pegout_sats: minPegoutSats,
       fee_sat_vb: exBtc.fee_sat_vb ?? 2,
     },
@@ -276,8 +327,8 @@ async function main() {
   console.log('\nNext: start the bridge -> `node bridge.mjs`');
 }
 
-export { token, isStrongToken, hasPrivateKey, buildConfig };
+export { token, isStrongToken, hasPrivateKey, setupReserve, buildConfig };
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
-  main().catch((e) => { console.error('[setup] FAILED:', e.message); process.exit(1); });
+  main().catch((e) => { console.error('[setup] FAILED:', redactPrivateKeys(e.message)); process.exit(1); });
 }

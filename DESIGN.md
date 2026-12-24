@@ -58,17 +58,23 @@ circulating SBTC (issued, less the float the bridge holds) equals the reserve.
 ## 3. Peg-in / peg-out (the bridge service)
 
 - **Peg-in:** the user sends real BTC to a deposit address of the bridge's N-of-M multisig on
-  testnet4. Once the deposit has at least one confirmation **and** Sequentia's Bitcoin anchor
-  has reached the block holding it, the bridge sends **SBTC 1:1** to the user's Sequentia
-  address, spending the SBTC float it holds first and reissuing only the shortfall. Every
-  Sequentia block that can carry the credit is then anchored at or above the deposit, so a
-  Bitcoin reorg that removes the deposit removes the credit with it.
+  testnet4. Once the deposit has at least `btc.min_conf` confirmations on Bitcoin's active chain
+  (default/floor `6` outside explicit regtest/test mode), its block hash matches Bitcoin's
+  canonical chain, **and** Sequentia's Bitcoin anchor has reached the block holding it, the
+  bridge sends **SBTC 1:1** to the user's Sequentia address, spending the SBTC float it holds
+  first and reissuing only the shortfall. Because a credit transaction is a normal Sequentia
+  transaction that can return to the mempool and be re-mined after an anchor reorganization,
+  safety relies on Bitcoin burial depth rather than assuming a Bitcoin reorg removes the credit;
+  if a previously credited deposit ever leaves Bitcoin's active chain or conflicts, the bridge
+  raises a critical alarm and halts further minting/crediting for operator intervention.
 - **Peg-out:** the user sends SBTC to a bridge address on Sequentia; once the block holding it
-  is final (on the active chain, certified, and anchored at a Bitcoin block with the deposit
-  confirmation depth), the bridge **releases reserve BTC 1:1** from the multisig to the user's
-  Bitcoin address. The returned SBTC is **not burned**: `destroyamount` cannot pay its fee in a
-  non-SEQ asset, so it stays in the bridge wallet as float, out of circulation, and the next
-  peg-in spends it before anything new is reissued.
+  is explicitly final (on the active chain, with `posfinal === true`, `anchorstatus === 'standing'`,
+  `chain_operational === true`, `unresolvedconflict === false`, and anchored on Bitcoin's active
+  chain at depth `>= max(btc.min_conf, btc.release_min_anchor_depth)`), the bridge **releases
+  reserve BTC 1:1** from the multisig to the user's Bitcoin address. The returned SBTC is
+  **not burned**: `destroyamount` cannot pay its fee in a non-SEQ asset, so it stays in the
+  bridge wallet as float, out of circulation, and the next peg-in spends it before anything new
+  is reissued.
 - Idempotent and crash-safe (persisted sets of processed deposits and peg-outs); never credits
   unbacked SBTC, never double-spends a reserve UTXO, never releases more than was returned.
   This is the security-critical component; keep it simple and auditable. Both flows are

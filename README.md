@@ -26,23 +26,29 @@ Design: [`DESIGN.md`](DESIGN.md).
 
 ## Flows
 - **Peg-in**: `POST /pegin {seq_recipient}` → a fresh BTC deposit address. Send real BTC there;
-  once the deposit has one confirmation **and** Sequentia's Bitcoin anchor has reached the block
+  once the deposit has at least `btc.min_conf` confirmations on Bitcoin's active chain (default
+  and floor `6` outside explicit regtest/test mode), its block hash matches Bitcoin's canonical
+  chain (`getblockhash(height)`), **and** Sequentia's Bitcoin anchor has reached the block
   holding it, the bridge sends **SBTC 1:1** to `seq_recipient`, spending its held float first and
   minting only the shortfall. A mint is a spend of the mint limiter, minted to the bridge wallet
   and recorded before it is broadcast; the credit is sent once it confirms. A peg-in that would
   take the window over its allowance waits for the next window, and while the limiter is braked
-  every peg-in that needs a mint waits. From then on every Sequentia block that can carry the credit is
-  anchored at or above the deposit's block, so a Bitcoin reorg that removes the deposit reorgs the
-  credit away with it. An unconfirmed deposit is never credited: a double-spend of it reorgs
-  nothing. `btc.min_conf` can raise the one-confirmation floor, never lower it.
+  every peg-in that needs a mint waits. Because a credit transaction is an ordinary Sequentia
+  transaction that can return to the mempool and be re-mined after a Sequentia anchor
+  reorganization, peg-in safety relies on Bitcoin burial depth rather than assuming a Bitcoin
+  reorg erases the credit; if a previously credited deposit ever leaves Bitcoin's active chain
+  or becomes conflicted, the bridge raises a critical alarm and halts all further peg-in
+  minting/crediting for operator intervention. An unconfirmed deposit is never credited.
 - **Peg-out**: `POST /pegout {btc_dest}` → a fresh Sequentia address. Send SBTC there; once the
   Sequentia block holding it is final, the bridge **releases reserve BTC 1:1** to `btc_dest`.
-  Final means the block is on the node's active chain, certified by the committee (itself or
-  through a certified block above it), and anchored at a Bitcoin block that the bridge's
-  bitcoind has on its best chain with at least `btc.min_conf` confirmations, the depth a
-  deposit needs before a credit. A release is a Bitcoin transaction and cannot be reorged away
-  with Sequentia, so it waits until a Bitcoin reorg can no longer take the return back
-  without going deeper than that. The returned SBTC is
+  Final means the block is on the node's active chain, reports all five explicit Sequentia
+  finality fields (`posfinal === true`, `anchorstatus === 'standing'`, `chain_operational === true`,
+  `unresolvedconflict === false`, and sufficient `anchordepth`), and is anchored at a Bitcoin
+  block that the bridge's bitcoind has on its best chain (`getblockhash(height) === anchorhash`)
+  with at least `max(btc.min_conf, btc.release_min_anchor_depth)` confirmations (default floor `6`,
+  `12` in `config.example.json`). A release is a Bitcoin transaction and cannot be undone once
+  broadcast, so `btc.release_min_anchor_depth` can enforce a deeper anchor burial requirement
+  than deposits. The returned SBTC is
   **not burned** (`destroyamount` cannot pay its fee in a non-SEQ asset); it stays in the bridge
   wallet as float, out of circulation, and is spent by the next peg-in before anything new is
   reissued.
@@ -56,15 +62,17 @@ Design: [`DESIGN.md`](DESIGN.md).
   `earmark_error` (these four figures are all `null`, with the reason here, whenever the SBTC
   balance or the wallet cannot be read or returns a malformed result or amount; they are never
   reported as 0 or as a partial set on failure), `sbtc_asset`, `reserve_addresses` (per-address reserve balances, checkable against any
-  explorer), `reserve_custody` (the live multisig descriptor) and `mint_limiter`: the covenant
+  explorer), `reserve_custody` (the live public multisig descriptor), `mint_halted` / `mint_halt`
+  (whether credited-deposit reorg detection has halted further peg-in minting/crediting), and
+  `mint_limiter`: the covenant
   that holds SBTC's reissuance token (its instance, address, coin and state, the allowance per
   window, whether it is braked or recovered), followed on chain, and `token_atoms_in_wallet`,
   which must be zero.
 - `GET /pegin/<deposit_address>` → the bound `seq_recipient` and every BTC deposit to that
   address: amount, confirmations (against `min_conf`), `state` (`waiting`, `in_progress`,
   `done`) and the SBTC `credit_txid` once credited, plus `anchor_height` and `btc_tip`: a
-  confirmed deposit in block `btc_tip - confirmations + 1` is credited once `anchor_height`
-  reaches it.
+  deposit with `min_conf` confirmations in block `btc_tip - confirmations + 1` is credited once
+  `anchor_height` reaches it.
 - `GET /pegout/<sbtc_address>` → the bound `btc_dest` and every SBTC return to that address,
   with the same fields and the BTC `release_txid` once released. A confirmed return shows
   `waiting` until its block is final.
@@ -150,6 +158,20 @@ tests in `test/`):
   recyclable float immediately before each credit send rather than once per poll loop. A failed
   earmark scan fails that credit closed rather than minting or risking spending a pending peg-out's
   SBTC.
+- **Credited-deposit reorg halt and recovery.** Once a BTC peg-in deposit is credited, the bridge
+  continues verifying it against Bitcoin's active chain until it reaches 100 confirmations
+  (`reorg_final: true`). While bitcoind is in initial block download, catching up / reindexing below
+  a deposit's height, or rescanning the wallet, peg-in minting pauses for that tick without setting
+  a permanent halt. On a synced, non-rescanning node, if a credited deposit is conflicted, evicted,
+  or its confirming block leaves Bitcoin's active chain, the bridge logs a `CRITICAL ALARM [MINT
+  HALT]`, persists `mint_halt` in `state.json`, returns HTTP `503` on `POST /pegin`, reports
+  `mint_halted: true` on `GET /status` and `GET /pegin/<address>`, and refuses all further peg-in
+  minting/crediting across restarts. To recover after investigating: stop the bridge, inspect
+  `mint_halt` in `state.json` (or `GET /status`), reconcile reserve BTC against circulating SBTC
+  and cover any reserve shortfall, mark the offending entry in `done` (`state.json`) with
+  `"reorg_final": true` so boot does not immediately re-trigger the halt (**never delete the
+  `done` entry**, as deleting it could cause a later re-mined deposit to be credited twice),
+  remove the `"mint_halt"` key from `state.json`, and restart the service.
 - **General design rules.** Fail closed, verify against chain state rather than local state, and
   keep the window between a safety check and the send it protects as narrow as possible. Sequentia
   fees are paid in the configured ordinary asset (`seq.fee_asset`) under the open fee market rather

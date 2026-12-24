@@ -109,6 +109,8 @@ test('SBTC minted through the mint limiter on regtest', { skip, timeout: 600000 
   const deposits = [];
   const btcrpc = async (method) => {
     if (method === 'listunspent') return deposits;
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     throw new Error('unexpected btc call ' + method);
   };
   __configureForTest({ state: STATE, seqrpc: bridge, btcrpc, seq: { sbtc_asset: sbtc.asset, fee_asset: FEE }, btc: {}, btcMinConf: 1, limiter });
