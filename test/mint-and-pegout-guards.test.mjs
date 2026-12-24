@@ -217,6 +217,8 @@ test('sbtcBalance queries explicit SBTC asset, resolves scalar/hex/label safely,
     },
     btcrpc: async (method) => {
       if (method === 'listunspent') return [{ txid: 'd1', vout: 0, address: 'dep1', amount: 0.5, confirmations: 6 }];
+      if (method === 'lockunspent') return true;
+      if (method === 'listtransactions') return [];
       throw new Error('unexpected ' + method);
     },
   });
@@ -260,6 +262,8 @@ test('reissueasset persists pending.mint_txid immediately, never overwrites it o
   const deposits = [{ txid: 'btcTx1', vout: 0, address: 'dep1', amount: 0.4, confirmations: 6 }];
   const btcrpc = async (method) => {
     if (method === 'listunspent') return deposits;
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     throw new Error('unexpected btc rpc ' + method);
   };
 
@@ -520,6 +524,8 @@ test('confirmed limiter mint followed by sendtoaddress failure preserves mint_tx
   };
   const btcrpc = async (method) => {
     if (method === 'listunspent') return [{ txid: 'cc'.repeat(32), vout: 0, address: 'depo', amount: 0.6, confirmations: 6 }];
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     throw new Error('unexpected btc rpc ' + method);
   };
   const limiter = {
@@ -778,6 +784,8 @@ test('full pending credit sats (pre-existing float + mint_atoms) are reserved ac
   ];
   const btcrpc = async (method) => {
     if (method === 'listunspent') return deposits;
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     throw new Error('unexpected btc rpc ' + method);
   };
 
@@ -836,6 +844,8 @@ test('full pending credit sats (pre-existing float + mint_atoms) are reserved ac
         { txid: 'txL1', vout: 0, address: 'depL1', amount: 0.4, confirmations: 6 },
         { txid: 'txL2', vout: 0, address: 'depL2', amount: 0.5, confirmations: 6 },
       ];
+      if (method === 'lockunspent') return true;
+      if (method === 'listtransactions') return [];
       throw new Error('unexpected btc rpc ' + method);
     },
   });

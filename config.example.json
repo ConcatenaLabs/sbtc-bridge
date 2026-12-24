@@ -17,6 +17,7 @@
     "multisig_desc": "wsh(sortedmulti(2,OP1_XPUB/*,OP2_XPUB/*,OP3_XPUB/*))#CHECKSUM",
     "change_addr": "A_RESERVE_MULTISIG_ADDRESS",
     "min_conf": 6,
+    "release_min_anchor_depth": 12,
     "min_pegout_sats": 10000,
     "fee_sat_vb": 2
   },

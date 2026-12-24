@@ -1,9 +1,9 @@
 // A peg-out releases reserve BTC only once the Sequentia block holding the
 // returned SBTC is explicitly final (`posfinal === true && !unresolvedconflict`,
-// or backed by a deep `anchorstatus === 'standing'` anchor at depth >= 6) AND
-// its Bitcoin anchor is on Bitcoin's active chain (`getblockhash(height) === anchorhash`)
-// with at least `btc.min_conf` confirmations (default 6). `poscertified === true`
-// alone never releases irreversible Bitcoin.
+// `anchorstatus === 'standing'`, `chain_operational === true`, and `anchordepth >= minDepth`)
+// AND its Bitcoin anchor is on Bitcoin's active chain (`getblockhash(height) === anchorhash`)
+// with at least `max(btc.min_conf, btc.release_min_anchor_depth)` confirmations (default floor 6).
+// `poscertified === true` alone never releases irreversible Bitcoin.
 //
 // Run: node --test test/pegout-anchor.test.mjs
 import test from 'node:test';
@@ -50,6 +50,8 @@ function makeChain() {
     if (method === 'listunspent') {
       return [{ txid: 'retTx', vout: 0, address: 'retAddr', amount: 0.3, asset: SBTC, confirmations: 3 }];
     }
+    if (method === 'listlockunspent') return [];
+    if (method === 'lockunspent') return true;
     if (method === 'gettransaction') return { txid: params[0], blockhash: 'S1', confirmations: 3 };
     if (method === 'getblockheader') {
       const h = c.headers[params[0]];
@@ -240,4 +242,40 @@ test('a return in a block off the active chain does not release', async () => {
   c.headers.S1.confirmations = -1;
   await scanPegouts();
   assert.equal(c.released.length, 0);
+});
+
+test('btc.release_min_anchor_depth enforces dedicated burial depth above btc.min_conf before releasing reserve BTC', async () => {
+  const c = makeChain();
+  setup(c, { btc: { ...BTC_CFG, min_conf: 6, release_min_anchor_depth: 12 } });
+
+  // Anchor at height 1000 with 6 confirmations (enough for btc.min_conf = 6, below release_min_anchor_depth = 12): MUST hold.
+  c.btcTip = 1005;
+  c.headers.S1.anchordepth = 6;
+  await scanPegouts();
+  assert.equal(c.released.length, 0, 'depth 6 (< release_min_anchor_depth 12) must not release');
+
+  // Anchor at depth 11 (still insufficient): MUST hold.
+  c.btcTip = 1010;
+  c.headers.S1.anchordepth = 11;
+  await scanPegouts();
+  assert.equal(c.released.length, 0, 'depth 11 (< release_min_anchor_depth 12) must not release');
+
+  // Bitcoin has 12 confirmations, but Sequentia header anchordepth is still 11: MUST hold.
+  c.btcTip = 1011;
+  c.headers.S1.anchordepth = 11;
+  await scanPegouts();
+  assert.equal(c.released.length, 0, 'Sequentia anchordepth 11 (< 12) must not release');
+
+  // Sequentia header anchordepth is 12, but Bitcoin anchor only has 11 confirmations: MUST hold.
+  c.btcTip = 1010;
+  c.headers.S1.anchordepth = 12;
+  await scanPegouts();
+  assert.equal(c.released.length, 0, 'Bitcoin anchor confirmations 11 (< 12) must not release');
+
+  // Both Sequentia anchordepth and Bitcoin anchor confirmations reach 12: release proceeds.
+  c.btcTip = 1011;
+  c.headers.S1.anchordepth = 12;
+  await scanPegouts();
+  assert.equal(c.released.length, 1, 'released once anchor reaches release_min_anchor_depth 12');
+  assert.equal(doneEntry(KEY).stage, 'broadcast');
 });

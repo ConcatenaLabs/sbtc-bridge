@@ -41,6 +41,8 @@ function makeSeqNode({ held = 0, sendMode = 'ok' } = {}) {
     }
     if (method === 'listtransactions') return node.wallet.slice().reverse();       // newest first, like the real RPC
     if (method === 'listunspent') return node.utxos;
+    if (method === 'listlockunspent') return [];
+    if (method === 'lockunspent') return true;
     throw new Error('unexpected seq rpc ' + method);
   };
   return node;
@@ -53,6 +55,8 @@ function makeBtcNode({ pegins = [], releaseMode = 'ok', input = 'reserveUTXO' } 
   node.btcrpc = async (method, params) => {
     node.calls[method] = (node.calls[method] || 0) + 1;
     if (method === 'listunspent') return node.pegins;
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     if (method === 'walletcreatefundedpsbt') return { psbt: 'psbt0' };
     if (method === 'walletprocesspsbt') return { psbt: 'psbt1' };
     if (method === 'finalizepsbt') return { complete: true, hex: 'DEADBEEF' };

@@ -1,7 +1,8 @@
-// A deposit is credited only once Sequentia's Bitcoin anchor covers the block
-// that confirmed it, so a Bitcoin reorg that removes the deposit also removes
-// the credit. An unconfirmed deposit is never credited: a double-spend of it
-// reorgs nothing.
+// A deposit is credited only once it is buried to btc.min_conf on Bitcoin's
+// active chain AND Sequentia's Bitcoin anchor covers its block. An unconfirmed
+// deposit is never covered; deeper burial and credited-deposit reorg checks
+// (rather than assuming a reorg erases a Sequentia credit) protect against
+// Bitcoin double-spends.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { anchorCovers } from '../bridge.mjs';

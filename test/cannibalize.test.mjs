@@ -111,6 +111,8 @@ function makeBtcNode({ pegins = [], input = 'reserveUTXO' } = {}) {
   node.btcrpc = async (method, params) => {
     node.calls[method] = (node.calls[method] || 0) + 1;
     if (method === 'listunspent') return node.pegins;                          // scanPegins: confirmed deposits
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     if (method === 'walletcreatefundedpsbt') return { psbt: 'psbt0' };
     if (method === 'walletprocesspsbt') return { psbt: 'psbt1' };
     if (method === 'finalizepsbt') return { complete: true, hex: 'DEADBEEF' };

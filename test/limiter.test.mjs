@@ -40,6 +40,8 @@ function world(fate) {
   };
   const btcrpc = async (method) => {
     if (method === 'listunspent') return [{ txid: 'dd'.repeat(32), vout: 0, address: 'depo', amount: 0.6, confirmations: 3 }];
+    if (method === 'lockunspent') return true;
+    if (method === 'listtransactions') return [];
     throw new Error('unexpected btc ' + method);
   };
   const limiter = { load: () => { throw new Error('no new mint may start'); } };
